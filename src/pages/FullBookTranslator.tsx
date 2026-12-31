@@ -43,6 +43,7 @@ import {
   listChapters,
   listGlossaryEntries,
   listTranslationsByBook,
+  onDataChanged,
 } from "@/lib/db";
 import { getActiveEngine, TranslationManager } from "@/lib/translators/types";
 import { fallbackModelLabel } from "@/lib/translators/catalog";
@@ -133,6 +134,7 @@ export default function FullBookTranslator() {
   const pausedRef = useRef(false);
   const glossaryPauseRef = useRef(false);
   const glossaryStopRef = useRef(false);
+  const glossaryBusyRef = useRef(false);
   const mountedRef = useRef(true);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -235,6 +237,33 @@ export default function FullBookTranslator() {
     };
     // Reloading on updatedAt would flash the workspace after saving details.
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [book?.id]);
+
+  // Keep the glossary in sync while this page is open so a later translation
+  // run follows the latest entries (edits, extraction, or manual restore).
+  // Extraction writes many entries, so skip reloads while it runs and
+  // debounce bursts; the extraction handler refreshes once at the end.
+  useEffect(() => {
+    if (!book?.id) return;
+    let active = true;
+    let timer: number | null = null;
+    const off = onDataChanged((store) => {
+      if (store !== "glossary" || glossaryBusyRef.current) return;
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        void listGlossaryEntries(book.id)
+          .then((list) => {
+            if (active && mountedRef.current) setGlossaryEntries(list);
+          })
+          .catch(() => undefined);
+      }, 250);
+    });
+    return () => {
+      active = false;
+      if (timer !== null) window.clearTimeout(timer);
+      off();
+    };
   }, [book?.id]);
 
   // ── Derived progress ─────────────────────────────────────────────────
@@ -371,6 +400,7 @@ export default function FullBookTranslator() {
       navigate("/settings");
       return;
     }
+    glossaryBusyRef.current = true;
     setGlossaryBusy(true);
     setGlossaryPaused(false);
     glossaryPauseRef.current = false;
@@ -417,6 +447,7 @@ export default function FullBookTranslator() {
         toast.error(error instanceof Error ? error.message : "Glossary extraction failed.");
       }
     } finally {
+      glossaryBusyRef.current = false;
       if (mountedRef.current) {
         setGlossaryBusy(false);
         setGlossaryPaused(false);
@@ -454,6 +485,16 @@ export default function FullBookTranslator() {
     stopRef.current = false;
     setRunError(null);
     setStoppedNote(null);
+
+    // Read the latest glossary right before the run so every chapter follows
+    // entries the user just added or edited in another tab or page.
+    let glossaryForRun = glossaryEntries;
+    try {
+      glossaryForRun = await listGlossaryEntries(book.id);
+      if (mountedRef.current) setGlossaryEntries(glossaryForRun);
+    } catch {
+      // Fall back to the glossary already loaded in state.
+    }
 
     const manager = new TranslationManager({
       providers: settings.providers,
@@ -496,7 +537,7 @@ export default function FullBookTranslator() {
         const result = await manager.translateChapter({
           paragraphs: chapter.paragraphs,
           contextHint,
-          glossary: glossaryEntries.length ? glossaryEntries : undefined,
+          glossary: glossaryForRun.length ? glossaryForRun : undefined,
           onProgress: (next) => {
             if (!mountedRef.current) return;
             setProgress({
@@ -1364,7 +1405,7 @@ export default function FullBookTranslator() {
                   </div>
                   <p className="mt-3 text-sm text-muted-foreground leading-relaxed">
                     Let {engine.meta.name} scan the book and save names, places, and special terms
-                    before you translate. Translations will use these terms consistently.
+                    with tags before you translate. Every translation request must follow these terms.
                   </p>
                   <button
                     type="button"

@@ -177,7 +177,10 @@ class TranslationMemory {
     const gHash =
       glossary && glossary.length > 0
         ? glossary
-            .map((e) => `${e.term}=${e.translation}`)
+            .map(
+              (e) =>
+                `${e.term}=${e.translation}|${e.category}|${e.gender ?? ""}|${e.notes ?? ""}|${(e.tags ?? []).join(",")}`,
+            )
             .sort()
             .join(",")
         : "";

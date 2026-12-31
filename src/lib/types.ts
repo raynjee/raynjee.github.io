@@ -149,6 +149,8 @@ export interface GlossaryEntry {
   translation: string;
   gender: "F" | "M" | "N" | null;
   category: "character" | "location" | "word" | "slang";
+  /** Extra tags for organizing entries. Category is always the first tag. */
+  tags?: string[];
   notes: string;
   createdAt: number;
   updatedAt: number;

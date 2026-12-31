@@ -657,6 +657,10 @@ export async function listGlossaryEntries(
     .filter((e) => e.bookId === bookId)
     .sort((a, b) => a.createdAt - b.createdAt);
 
+  // Book-specific entries override built-in reference terms with the same
+  // source text, so the AI never gets two different approved translations.
+  const bookTerms = new Set(bookEntries.map((e) => e.term.trim().toLowerCase()));
+
   // Merge built-in reference glossary (Chinese wuxia/xianxia & Korean terms).
   // Reference entries use bookId="ref:global" and synthetic IDs so they never
   // collide with user-created entries. They are read-only and always available.
@@ -670,9 +674,10 @@ export async function listGlossaryEntries(
     notes: r.notes,
     createdAt: 0,
     updatedAt: 0,
-  }));
+  })).filter((r) => !bookTerms.has(r.term.trim().toLowerCase()));
 
-  return [...refEntries, ...bookEntries];
+  // Book entries come first so the user's own glossary is easy to find.
+  return [...bookEntries, ...refEntries];
 }
 
 export async function deleteGlossaryEntry(id: string): Promise<void> {

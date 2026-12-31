@@ -3,16 +3,21 @@
 // so switching engines never changes how chapters are assembled.
 
 import type { GlossaryEntry } from "../types";
+import { entryTags } from "../glossary";
 import type { TranslateRequest } from "./types";
 
 export function buildTranslationPrompts(req: TranslateRequest): {
   system: string;
   user: string;
 } {
-  return { system: buildSystemPrompt(req), user: buildUserPrompt(req) };
+  const glossaryBlock = buildGlossaryBlock(req.glossary, req.paragraphs, req.contextHint);
+  return {
+    system: buildSystemPrompt(req, glossaryBlock),
+    user: buildUserPrompt(req, !!glossaryBlock),
+  };
 }
 
-function buildSystemPrompt(req: TranslateRequest): string {
+function buildSystemPrompt(req: TranslateRequest, glossaryBlock: string | null): string {
   const source = sourceLabel(req.source);
   const isCjkSource =
     req.source === "zh" || req.source === "ja" || req.source === "ko" || req.source === "auto";
@@ -28,25 +33,87 @@ function buildSystemPrompt(req: TranslateRequest): string {
     'Output each translated paragraph prefixed with its index in square brackets, for example "[1] Translated text".',
     "Start each paragraph on a new line. Keep the paragraph order intact. Each numbered paragraph may be several sentences long — keep all of it.",
   ];
-  const glossaryBlock = buildGlossaryBlock(req.glossary);
-  return glossaryBlock ? `${glossaryBlock}\n\n${base.join(" ")}` : base.join(" ");
+  // Keep the glossary last so it is the final, strongest instruction.
+  return glossaryBlock ? `${base.join(" ")}\n\n${glossaryBlock}` : base.join(" ");
 }
 
-function buildGlossaryBlock(entries?: GlossaryEntry[]): string | null {
+const GLOSSARY_GROUPS: Array<{ category: GlossaryEntry["category"]; heading: string }> = [
+  { category: "character", heading: "Characters & people" },
+  { category: "location", heading: "Places & locations" },
+  { category: "word", heading: "Terms & words" },
+  { category: "slang", heading: "Slang & expressions" },
+];
+
+function buildGlossaryBlock(
+  entries: GlossaryEntry[] | undefined,
+  paragraphs: string[],
+  contextHint?: string,
+): string | null {
   if (!entries || entries.length === 0) return null;
-  const lines = entries.map(
-    (e) =>
-      `${e.term} → ${e.translation}${e.gender === "F" || e.gender === "M" ? ` (${e.gender})` : ""}`,
-  );
+
+  const sourceText = `${contextHint ?? ""}\n${paragraphs.join("\n")}`.toLowerCase();
+
+  // One approved translation per term. Book entries always go to the model
+  // and beat reference entries. Built-in reference entries go only when
+  // their term appears in this request, so the prompt stays small and the
+  // book's own terms stay prominent. Newer edits win within each kind.
+  const byTerm = new Map<string, GlossaryEntry>();
+  for (const entry of entries) {
+    const term = entry.term?.trim();
+    const translation = entry.translation?.trim();
+    if (!term || !translation) continue;
+    const isRef = entry.bookId === "ref:global";
+    const key = term.toLowerCase();
+    const existing = byTerm.get(key);
+    if (existing && existing.bookId !== "ref:global" && isRef) continue;
+    if (isRef && !sourceText.includes(key)) continue;
+    byTerm.set(key, { ...entry, term, translation });
+  }
+  if (byTerm.size === 0) return null;
+
+  const grouped = new Map<GlossaryEntry["category"], string[]>();
+  for (const entry of byTerm.values()) {
+    const isRef = entry.bookId === "ref:global";
+    const category = (GLOSSARY_GROUPS.some((g) => g.category === entry.category)
+      ? entry.category
+      : "word") as GlossaryEntry["category"];
+    const extras: string[] = [];
+    if (entry.gender === "F") extras.push("female");
+    else if (entry.gender === "M") extras.push("male");
+    else if (entry.gender === "N") extras.push("gender-neutral");
+    const extraTags = entryTags(entry).filter((tag) => tag !== category);
+    if (extraTags.length > 0) extras.push(extraTags.join(", "));
+    // Reference entries stay terse; book entries carry notes for context.
+    const note = isRef ? "" : entry.notes?.trim();
+    const line = `- ${entry.term} → ${entry.translation}${
+      extras.length > 0 ? ` (${extras.join("; ")})` : ""
+    }${note ? ` — ${note}` : ""}`;
+    const bucket = grouped.get(category) ?? [];
+    bucket.push(line);
+    grouped.set(category, bucket);
+  }
+
+  const sections: string[] = [];
+  for (const group of GLOSSARY_GROUPS) {
+    const lines = grouped.get(group.category);
+    if (lines && lines.length > 0) sections.push(`${group.heading}:`, ...lines);
+  }
+  if (sections.length === 0) return null;
+
   return [
-    "=== GLOSSARY — CANONICAL TRANSLATIONS ===",
-    "These are the approved English names for this book. They OVERRIDE any other translation you may know. Use them EXACTLY for characters, locations, and defined terms. If a term appears in the source and has a glossary entry, you MUST use the glossary translation.",
+    "=== BOOK GLOSSARY — MANDATORY TERMINOLOGY ===",
+    "The entries below are the approved English translations for this book. Following them is MANDATORY:",
+    "1. Every time a listed source term appears in the text, use its approved English translation EXACTLY as written. Never use another spelling, a synonym, a paraphrase, or a different romanization.",
+    "2. The glossary overrides your own knowledge and every other translation. If a term is listed, the glossary wins.",
+    "3. Apply an entry inside longer names, titles, and phrases as well.",
+    "4. Keep the same spelling for each term in every paragraph and every chapter.",
+    "5. Use gender, tags, and notes only for grammar and context (for example, pronoun choice). Never change the approved translation.",
     "",
-    ...lines,
+    ...sections,
   ].join("\n");
 }
 
-function buildUserPrompt(req: TranslateRequest): string {
+function buildUserPrompt(req: TranslateRequest, hasGlossary: boolean): string {
   const header = req.contextHint ? `Context: ${req.contextHint}\n\n` : "";
   const lines = req.paragraphs.map((p, i) => `[${i + 1}] ${p}`).join("\n");
   return [
@@ -57,6 +124,12 @@ function buildUserPrompt(req: TranslateRequest): string {
     "Do NOT wrap the output in markdown code fences. Do NOT add commentary.",
     "",
     lines,
+    ...(hasGlossary
+      ? [
+          "",
+          "REMINDER: The book glossary is mandatory. Use its exact English translation for every listed term.",
+        ]
+      : []),
   ].join("\n");
 }
 

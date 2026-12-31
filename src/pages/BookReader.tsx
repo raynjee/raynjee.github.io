@@ -34,7 +34,7 @@ import { useNavigate, useParams } from "react-router";
 import { StudioShell } from "@/components/StudioShell";
 import { DeepSeekWaitNotice } from "@/components/DeepSeekWaitNotice";
 import { useLibrary, notifyLibraryChanged, saveTranslation } from "@/hooks/use-library";
-import { listChapters, getChapter, getTranslation, listGlossaryEntries } from "@/lib/db";
+import { listChapters, getChapter, getTranslation, listGlossaryEntries, onDataChanged } from "@/lib/db";
 import type { Book, Chapter, ChapterTranslation, GlossaryEntry } from "@/lib/types";
 import { useSettings } from "@/hooks/use-settings";
 import { TranslationManager } from "@/lib/translators/types";
@@ -97,6 +97,24 @@ export default function BookReader() {
   const [chapters, setChapters] = useState<Chapter[]>([]);
   const [translations, setTranslations] = useState<Record<string, ChapterTranslation>>({});
   const [glossaryEntries, setGlossaryEntries] = useState<GlossaryEntry[]>([]);
+  // Reload the glossary whenever it changes (edits, extraction, manual restore)
+  // so the next translation request follows the latest entries.
+  useEffect(() => {
+    if (!bookId) return;
+    let active = true;
+    const off = onDataChanged((store) => {
+      if (store !== "glossary") return;
+      void listGlossaryEntries(bookId)
+        .then((list) => {
+          if (active) setGlossaryEntries(list);
+        })
+        .catch(() => undefined);
+    });
+    return () => {
+      active = false;
+      off();
+    };
+  }, [bookId]);
   const [activeId, setActiveId] = useState<string | null>(chapterId ?? null);
   const [busy, setBusy] = useState(false);
   const [paused, setPaused] = useState(false);
@@ -294,6 +312,19 @@ export default function BookReader() {
     toast.success("Version restored.");
   }, [book, activeChapter]);
 
+  // Read the latest saved glossary (book entries + reference terms) before a
+  // translation request. Falls back to the loaded copy if the read fails.
+  const loadLatestGlossary = useCallback(async (): Promise<GlossaryEntry[]> => {
+    if (!book) return glossaryEntries;
+    try {
+      const fresh = await listGlossaryEntries(book.id);
+      setGlossaryEntries(fresh);
+      return fresh;
+    } catch {
+      return glossaryEntries;
+    }
+  }, [book, glossaryEntries]);
+
   // Re-translate a single paragraph with an optional hint. Used by both
   // the inline Undo2 button (no hint) and the paragraph-menu preset chips
   // and freeform input (with hint). Hoisted here so both call sites share
@@ -310,13 +341,14 @@ export default function BookReader() {
       const hintSuffix =
         hint && hint.trim() ? ` Hint for this paragraph: ${hint.trim()}.` : "";
       try {
+        const latestGlossary = await loadLatestGlossary();
         const res = await mgr.translateChapter({
           paragraphs: [activeChapter.paragraphs[idx]],
           contextHint:
             `Single paragraph from "${activeChapter.title}".` +
             buildBookMetaHint(book) +
             hintSuffix,
-          glossary: glossaryEntries.length ? glossaryEntries : undefined,
+          glossary: latestGlossary.length ? latestGlossary : undefined,
           skipCache: true,
         });
         const txt = res.rows[0];
@@ -340,7 +372,7 @@ export default function BookReader() {
         // surfacing errors to the user.
       }
     },
-    [book, activeChapter, activeTranslation, glossaryEntries],
+    [book, activeChapter, activeTranslation, loadLatestGlossary],
   );
 
   // Load all chapters + translations when the book opens
@@ -582,10 +614,11 @@ export default function BookReader() {
       const mgr = makeManager();
       managerRef.current = mgr;
       (window as unknown as { __translationManager?: TranslationManager | null }).__translationManager = mgr;
+      const latestGlossary = await loadLatestGlossary();
       const result = await mgr.translateChapter({
         paragraphs: ch.paragraphs,
         contextHint: `Chapter: ${ch.title}. From ${book.title}.${buildBookMetaHint(book)}`,
-        glossary: glossaryEntries.length ? glossaryEntries : undefined,
+        glossary: latestGlossary.length ? latestGlossary : undefined,
         onProgress: (p) => setProgress({ done: p.done, total: p.total, provider: p.provider }),
         onPartialRows: (partialRows) => {
           const partialTr: ChapterTranslation = {
@@ -768,6 +801,7 @@ export default function BookReader() {
     batchProgress.current = { done: 0, total: remaining.length };
     const mgr = makeManager();
     managerRef.current = mgr;
+    const latestGlossary = await loadLatestGlossary();
     try {
       for (const c of remaining) {
         // Bail if the user paused OR the component has unmounted (we don't
@@ -794,7 +828,7 @@ export default function BookReader() {
         try {              const result = await mgr.translateChapter({
                 paragraphs: c.paragraphs,
                 contextHint: `Chapter: ${c.title}. From ${book.title}.${buildBookMetaHint(book)}`,
-                glossary: glossaryEntries.length ? glossaryEntries : undefined,
+                glossary: latestGlossary.length ? latestGlossary : undefined,
                 onProgress: (p) => {
                   if (!mountedRef.current) return;
                   setProgress({ done: p.done, total: p.total, provider: p.provider });
@@ -1369,10 +1403,11 @@ export default function BookReader() {
                     if (!book || !activeChapter) return;
                     const tr = activeTranslation ?? makeEmptyTranslation(book.id, activeChapter.id, activeChapter.paragraphs.length);
                     const mgr = makeManager();
+                    const latestGlossary = await loadLatestGlossary();
                     const res = await mgr.translateChapter({
                       paragraphs: [activeChapter.paragraphs[paragraphIdx]],
                       contextHint: `Single paragraph from "${activeChapter.title}".${buildBookMetaHint(book)}`,
-                      glossary: glossaryEntries.length ? glossaryEntries : undefined,
+                      glossary: latestGlossary.length ? latestGlossary : undefined,
                       skipCache: true,
                     });
                     const txt = res.rows[0];

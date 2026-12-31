@@ -41,7 +41,7 @@ import {
   useAllBookStats,
   useLibrary,
 } from "@/hooks/use-library";
-import { listChapters, putBook, putChapters } from "@/lib/db";
+import { listChapters, listGlossaryEntries, putBook, putChapters } from "@/lib/db";
 import {
   buildSampleEpub,
   fetchTestEpubFile,
@@ -918,9 +918,11 @@ export function BookEditor({ bookId }: { bookId: string }) {
         source: book.language,
         target: "en",
       });
+      const glossary = await listGlossaryEntries(book.id);
       const result = await mgr.translateChapter({
         paragraphs: [text.trim()],
         contextHint: `Translate this ${kind} from "${book.title}" to natural English. Return ONLY the translated text, nothing else.`,
+        glossary: glossary.length ? glossary : undefined,
       });
       if (result.failed) {
         toast.error(
@@ -1255,9 +1257,11 @@ export function BookEditor({ bookId }: { bookId: string }) {
                   }));
                   items.push(...chapterItems);
                   if (items.length === 0) { setTranslatingMeta(false); return; }
+                  const glossary = await listGlossaryEntries(book.id);
                   const result = await mgr.translateChapter({
                     paragraphs: items.map((i) => i.text),
                     contextHint: `Translate these book metadata entries from "${book.title}" to natural English. Preserve the item kind context: book title, author name, description, and chapter titles. Return ONLY the translated entries, one per line, in the same order.`,
+                    glossary: glossary.length ? glossary : undefined,
                   });
                   if (result.failed) {
                     toast.error(

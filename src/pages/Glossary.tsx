@@ -19,6 +19,7 @@ import {
   Globe,
   Pause,
   Play,
+  Tag,
 } from "lucide-react";
 import { useNavigate, useParams } from "react-router";
 import { StudioShell } from "@/components/StudioShell";
@@ -27,6 +28,15 @@ import { useLibrary } from "@/hooks/use-library";
 import { useSettings } from "@/hooks/use-settings";
 import { listChapters, listGlossaryEntries, putGlossaryEntry, deleteGlossaryEntry } from "@/lib/db";
 import type { GlossaryEntry } from "@/lib/types";
+import {
+  GLOSSARY_CATEGORIES as CATEGORIES,
+  GLOSSARY_CATEGORY_LABELS as CATEGORY_LABELS,
+  entryTags,
+  formatTags,
+  glossaryTagLabel,
+  normalizeTagList,
+  parseTagInput,
+} from "@/lib/glossary";
 import { getActiveEngine } from "@/lib/translators/types";
 import { isDeepSeekWaitAbort } from "@/lib/translators/deepseek-gate";
 import { toast } from "sonner";
@@ -46,9 +56,10 @@ const EXTRACTION_PROMPT = [
   '- "translation": English meaning',
   '- "category": strictly "character", "location", "word", or "slang"',
   '- "gender": strictly "F" (female), "M" (male), "N" (neutral/ambiguous), or null (for non-character entries). Base character gender on name patterns (芳→F, 强→M), titles (奶奶→F, 叔叔→M), honorifics, and contextual clues.',
+  '- "tags": array of short lowercase English labels such as "sect", "technique", "title", "item", "creature", "organization", "family", or "nickname". Use [] when none apply. Do not repeat the category as a tag.',
   '- "notes": brief context in English (one sentence)',
   "",
-  'Example: [{"term":"周娇娇","translation":"Zhou Jiaojiao","category":"character","gender":"F","notes":"Protagonist"},{"term":"老大","translation":"Eldest","category":"character","gender":"N","notes":"Gender ambiguous from context"}]',
+  'Example: [{"term":"周娇娇","translation":"Zhou Jiaojiao","category":"character","gender":"F","tags":["protagonist"],"notes":"Protagonist"},{"term":"青云宗","translation":"Azure Cloud Sect","category":"location","gender":null,"tags":["sect","organization"],"notes":"The sect where the story begins"}]',
 ].join("\n");
 
 // ── Helpers ───────────────────────────────────────────────────────────
@@ -62,20 +73,6 @@ function formatEta(remaining: number, avgChunkMs: number): string {
   return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
 }
 
-const CATEGORIES: Array<GlossaryEntry["category"]> = [
-  "character",
-  "location",
-  "word",
-  "slang",
-];
-
-const CATEGORY_LABELS: Record<GlossaryEntry["category"], string> = {
-  character: "Character",
-  location: "Location",
-  word: "Word",
-  slang: "Slang",
-};
-
 function isRefEntry(entry: GlossaryEntry): boolean {
   return entry.bookId === "ref:global";
 }
@@ -86,6 +83,39 @@ const GENDER_LABEL: Record<string, string> = {
   M: "Male",
   N: "Neutral",
 };
+
+type GlossaryDraft = {
+  term: string;
+  translation: string;
+  category: GlossaryEntry["category"];
+  gender: GlossaryEntry["gender"];
+  notes: string;
+  tags: string;
+};
+
+const EMPTY_DRAFT: GlossaryDraft = {
+  term: "",
+  translation: "",
+  category: "character",
+  gender: null,
+  notes: "",
+  tags: "",
+};
+
+function TagBadge({ tag, primary }: { tag: string; primary?: boolean }) {
+  return (
+    <span
+      className={cn(
+        "inline-block text-[10px] uppercase tracking-[0.16em] px-2 py-0.5 border",
+        primary
+          ? "border-foreground/25 text-foreground/80 bg-foreground/[0.04]"
+          : "border-border text-muted-foreground",
+      )}
+    >
+      {glossaryTagLabel(tag)}
+    </span>
+  );
+}
 
 export default function Glossary() {
   const { bookId } = useParams<{ bookId: string }>();
@@ -108,21 +138,11 @@ export default function Glossary() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [showAddForm, setShowAddForm] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [activeTag, setActiveTag] = useState<string | null>(null);
+  const [scope, setScope] = useState<"all" | "book">("all");
 
   // Draft state for new & edited rows.
-  const [draft, setDraft] = useState<{
-    term: string;
-    translation: string;
-    category: GlossaryEntry["category"];
-    gender: GlossaryEntry["gender"];
-    notes: string;
-  }>({
-    term: "",
-    translation: "",
-    category: "character",
-    gender: null,
-    notes: "",
-  });
+  const [draft, setDraft] = useState<GlossaryDraft>(EMPTY_DRAFT);
 
   // ── Load entries ─────────────────────────────────────────────────────
 
@@ -151,6 +171,7 @@ export default function Glossary() {
       category: e.category,
       gender: e.gender,
       notes: e.notes,
+      tags: formatTags(e.tags),
     });
   };
 
@@ -160,7 +181,7 @@ export default function Glossary() {
   };
 
   const resetDraft = () => {
-    setDraft({ term: "", translation: "", category: "character", gender: null, notes: "" });
+    setDraft(EMPTY_DRAFT);
   };
 
   // ── Save edited row ──────────────────────────────────────────────────
@@ -178,6 +199,7 @@ export default function Glossary() {
       translation: draft.translation.trim(),
       category: draft.category,
       gender: draft.gender,
+      tags: parseTagInput(draft.tags).filter((tag) => tag !== draft.category),
       notes: draft.notes.trim(),
       updatedAt: Date.now(),
     };
@@ -208,33 +230,53 @@ export default function Glossary() {
       groups.get(key)!.push(e);
     }
 
-    let removed = 0;
     const toDelete: string[] = [];
+    const tagUpdates: GlossaryEntry[] = [];
 
     for (const [, group] of groups) {
       if (group.length <= 1) continue;
-      // Score each entry: prefer ones with notes, gender, longer translation, newer.
+      // Score each entry: prefer ones with notes, tags, gender, longer translation, newer.
       const score = (e: GlossaryEntry) =>
         (e.notes.trim() ? 3 : 0) +
+        (e.tags?.length ? 1 : 0) +
         (e.gender ? 2 : 0) +
         Math.min(e.translation.length, 30) +
         (e.updatedAt / 1e12);
       group.sort((a, b) => score(b) - score(a));
-      // Keep the first (best), delete the rest.
+      // Keep the first (best), merge every extra tag into it, delete the rest.
+      const keep = group[0];
+      const mergedTags = new Set<string>();
+      for (const e of group) for (const tag of e.tags ?? []) mergedTags.add(tag);
+      mergedTags.delete(keep.category);
+      const merged = [...mergedTags];
+      if (merged.join("|") !== (keep.tags ?? []).join("|")) {
+        tagUpdates.push({ ...keep, tags: merged, updatedAt: Date.now() });
+      }
       for (let i = 1; i < group.length; i++) {
         toDelete.push(group[i].id);
       }
     }
 
-    if (toDelete.length === 0) {
+    if (toDelete.length === 0 && tagUpdates.length === 0) {
       toast.message("No duplicates found.");
       return;
     }
 
-    // Delete from IndexedDB and state.
-    await Promise.all(toDelete.map((id) => deleteGlossaryEntry(id)));
-    setEntries((prev) => prev.filter((e) => !toDelete.includes(e.id)));
-    toast.success(`Removed ${toDelete.length} duplicate${toDelete.length > 1 ? "s" : ""}.`);
+    // Persist deletions and merged tags, then update state.
+    await Promise.all([
+      ...toDelete.map((id) => deleteGlossaryEntry(id)),
+      ...tagUpdates.map((entry) => putGlossaryEntry(entry)),
+    ]);
+    const deleted = new Set(toDelete);
+    const updatedById = new Map(tagUpdates.map((entry) => [entry.id, entry]));
+    setEntries((prev) =>
+      prev.filter((e) => !deleted.has(e.id)).map((e) => updatedById.get(e.id) ?? e),
+    );
+    if (toDelete.length > 0) {
+      toast.success(`Removed ${toDelete.length} duplicate${toDelete.length > 1 ? "s" : ""}.`);
+    } else {
+      toast.success("Merged duplicate tags.");
+    }
   };
 
   // ── Add a new row ────────────────────────────────────────────────────
@@ -252,6 +294,7 @@ export default function Glossary() {
       translation: draft.translation.trim(),
       category: draft.category,
       gender: draft.gender,
+      tags: parseTagInput(draft.tags).filter((tag) => tag !== draft.category),
       notes: draft.notes.trim(),
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -471,6 +514,7 @@ export default function Glossary() {
                 item.gender === "F" || item.gender === "M" || item.gender === "N"
                   ? item.gender
                   : null;
+              const tags = normalizeTagList(item.tags).filter((tag) => tag !== category);
               const entry: GlossaryEntry = {
                 id: `${bookId}:${uid()}`,
                 bookId,
@@ -478,6 +522,7 @@ export default function Glossary() {
                 translation,
                 category: category as GlossaryEntry["category"],
                 gender: gender as GlossaryEntry["gender"],
+                tags,
                 notes: (item.notes ?? "").trim(),
                 createdAt: now + totalSaved,
                 updatedAt: now + totalSaved,
@@ -582,18 +627,54 @@ export default function Glossary() {
     }
   };
 
-  // ── Filtered entries for search ────────────────────────────────────
+  // ── Tag counts + filtered entries ──────────────────────────────────
+
+  const bookEntryCount = useMemo(
+    () => entries.filter((entry) => !isRefEntry(entry)).length,
+    [entries],
+  );
+
+  const scopedEntries = useMemo(
+    () => (scope === "book" ? entries.filter((entry) => !isRefEntry(entry)) : entries),
+    [entries, scope],
+  );
+
+  const tagCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const entry of scopedEntries) {
+      for (const tag of entryTags(entry)) {
+        counts.set(tag, (counts.get(tag) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [scopedEntries]);
+
+  const allTags = useMemo(() => {
+    const fixed = CATEGORIES.filter((category) => tagCounts.has(category));
+    const custom = [...tagCounts.keys()]
+      .filter((tag) => !(CATEGORIES as string[]).includes(tag))
+      .sort((a, b) => a.localeCompare(b));
+    return [...fixed, ...custom];
+  }, [tagCounts]);
+
+  useEffect(() => {
+    if (activeTag && !tagCounts.has(activeTag)) setActiveTag(null);
+  }, [activeTag, tagCounts]);
 
   const filteredEntries = useMemo(() => {
-    if (!searchQuery.trim()) return entries;
     const q = searchQuery.trim().toLowerCase();
-    return entries.filter(
-      (e) =>
-        e.term.toLowerCase().includes(q) ||
-        e.translation.toLowerCase().includes(q) ||
-        e.notes.toLowerCase().includes(q),
-    );
-  }, [entries, searchQuery]);
+    return scopedEntries.filter((entry) => {
+      const tags = entryTags(entry);
+      if (activeTag && !tags.includes(activeTag)) return false;
+      if (!q) return true;
+      return (
+        entry.term.toLowerCase().includes(q) ||
+        entry.translation.toLowerCase().includes(q) ||
+        entry.notes.toLowerCase().includes(q) ||
+        tags.some((tag) => tag.includes(q))
+      );
+    });
+  }, [scopedEntries, searchQuery, activeTag]);
 
   if (!book || !bookId) {
     return (
@@ -701,11 +782,12 @@ export default function Glossary() {
         <div className="mt-8 border border-border bg-card rounded-xl p-5 space-y-2">
           <p className="text-sm leading-relaxed">
             <strong>{getActiveEngine(settings).meta.name}</strong> reads the book in safe chunks and saves character names,
-            locations, slang, and difficult terms. Those entries then guide every translation.
+            locations, slang, and difficult terms, each with tags. Every translation request must follow these entries.
           </p>
           <p className="text-sm text-muted-foreground leading-relaxed">
-            Large books can take a while. Progress is saved after each chunk, so you can
-            pause, leave the page, and resume later.
+            Filter the list by tag (Character, Location, Word, Slang, or your own tags) to keep it organized.
+            After you change an entry, retranslate the chapter to apply it. Progress is saved after each chunk,
+            so you can pause, leave the page, and resume later.
           </p>
         </div>
 
@@ -794,7 +876,7 @@ export default function Glossary() {
             <p className="text-muted-foreground mt-2 max-w-[44ch] mx-auto text-sm leading-relaxed">
               Click <strong>Extract from EPUB</strong> to have the AI scan the
               entire novel for characters, locations, slang, and difficult
-              words — or add entries by hand.
+              words — or add entries by hand. Use tags to organize them.
             </p>
           </div>
         ) : (
@@ -806,7 +888,7 @@ export default function Glossary() {
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={`Search ${entries.length} entries by term, translation, or notes…`}
+                placeholder={`Search ${entries.length} entries by term, translation, notes, or tag…`}
                 className="w-full h-11 pl-10 pr-10 bg-transparent border border-border focus:border-foreground outline-none text-sm"
               />
               {searchQuery && (
@@ -820,9 +902,68 @@ export default function Glossary() {
                 </button>
               )}
             </div>
-            {searchQuery && filteredEntries.length === 0 && (
+
+            {/* Tag filter */}
+            {entries.length > 0 && (
+              <div
+                className="mt-4 flex flex-wrap items-center gap-2"
+                role="group"
+                aria-label="Filter glossary by tag"
+              >
+                <button
+                  type="button"
+                  onClick={() => setActiveTag(null)}
+                  aria-pressed={activeTag === null}
+                  className={cn(
+                    "h-11 sm:h-10 px-3 inline-flex items-center gap-1.5 border text-[10px] uppercase tracking-[0.16em] transition-colors",
+                    activeTag === null
+                      ? "bg-foreground text-background border-foreground"
+                      : "border-border text-muted-foreground hover:text-foreground hover:border-foreground/40",
+                  )}
+                >
+                  <Tag className="w-3.5 h-3.5" strokeWidth={1.4} />
+                  All tags
+                  <span className="tabular-nums opacity-70">{scopedEntries.length}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setScope(scope === "book" ? "all" : "book")}
+                  aria-pressed={scope === "book"}
+                  title="Show only glossary entries for this book"
+                  className={cn(
+                    "h-11 sm:h-10 px-3 inline-flex items-center gap-1.5 border text-[10px] uppercase tracking-[0.16em] transition-colors",
+                    scope === "book"
+                      ? "bg-foreground text-background border-foreground"
+                      : "border-border text-muted-foreground hover:text-foreground hover:border-foreground/40",
+                  )}
+                >
+                  <BookOpen className="w-3.5 h-3.5" strokeWidth={1.4} />
+                  Book only
+                  <span className="tabular-nums opacity-70">{bookEntryCount}</span>
+                </button>
+                {allTags.map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    onClick={() => setActiveTag(tag)}
+                    aria-pressed={activeTag === tag}
+                    className={cn(
+                      "h-11 sm:h-10 px-3 inline-flex items-center gap-1.5 border text-[10px] uppercase tracking-[0.16em] transition-colors",
+                      activeTag === tag
+                        ? "bg-foreground text-background border-foreground"
+                        : "border-border text-muted-foreground hover:text-foreground hover:border-foreground/40",
+                    )}
+                  >
+                    {glossaryTagLabel(tag)}
+                    <span className="tabular-nums opacity-70">{tagCounts.get(tag) ?? 0}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {(searchQuery || activeTag || scope === "book") && filteredEntries.length === 0 && (
               <p className="mt-6 text-center text-sm text-muted-foreground">
-                No entries match "{searchQuery}".
+                No entries match the current search, tag, or book filter.
               </p>
             )}
 
@@ -843,9 +984,9 @@ export default function Glossary() {
               <div className="grid grid-cols-12 gap-3 px-4 py-3 border-b border-border bg-card text-[10px] uppercase tracking-[0.18em] text-muted-foreground">
                 <span className="col-span-3">Term</span>
                 <span className="col-span-3">Translation</span>
-                <span className="col-span-1">Category</span>
+                <span className="col-span-2">Tags</span>
                 <span className="col-span-1">Gender</span>
-                <span className="col-span-3">Notes</span>
+                <span className="col-span-2">Notes</span>
                 <span className="col-span-1 text-right">Actions</span>
               </div>
 
@@ -950,10 +1091,10 @@ function GlossaryMobileCard({
           </div>
         )}
       </div>
-      <div className="flex items-center gap-2 flex-wrap">
-        <span className="inline-block text-[10px] uppercase tracking-[0.16em] px-2 py-0.5 border border-border text-muted-foreground">
-          {CATEGORY_LABELS[entry.category]}
-        </span>
+      <div className="flex items-center gap-1.5 flex-wrap">
+        {entryTags(entry).map((tag, index) => (
+          <TagBadge key={tag} tag={tag} primary={index === 0} />
+        ))}
         {entry.gender && (
           <span className="inline-block text-[10px] uppercase tracking-[0.16em] px-2 py-0.5 border border-border text-muted-foreground">
             {GENDER_LABEL[entry.gender] ?? entry.gender}
@@ -999,10 +1140,10 @@ function GlossaryViewRow({
       <span className="col-span-3 text-sm text-foreground/85">
         {entry.translation}
       </span>
-      <span className="col-span-1">
-        <span className="inline-block text-[10px] uppercase tracking-[0.16em] px-2 py-0.5 border border-border text-muted-foreground">
-          {CATEGORY_LABELS[entry.category]}
-        </span>
+      <span className="col-span-2 flex flex-wrap items-center gap-1">
+        {entryTags(entry).map((tag, index) => (
+          <TagBadge key={tag} tag={tag} primary={index === 0} />
+        ))}
       </span>
       <span className="col-span-1">
         {genderBadge && (
@@ -1020,7 +1161,7 @@ function GlossaryViewRow({
           </span>
         )}
       </span>
-      <span className="col-span-3 text-xs text-muted-foreground truncate">
+      <span className="col-span-2 text-xs text-muted-foreground truncate" title={entry.notes || undefined}>
         {entry.notes || "—"}
       </span>
       <span className="col-span-1 flex items-center justify-end gap-1.5">
@@ -1057,22 +1198,8 @@ function GlossaryEditRow({
   onSave,
   onCancel,
 }: {
-  draft: {
-    term: string;
-    translation: string;
-    category: GlossaryEntry["category"];
-    gender: GlossaryEntry["gender"];
-    notes: string;
-  };
-  setDraft: React.Dispatch<
-    React.SetStateAction<{
-      term: string;
-      translation: string;
-      category: GlossaryEntry["category"];
-      gender: GlossaryEntry["gender"];
-      notes: string;
-    }>
-  >;
+  draft: GlossaryDraft;
+  setDraft: React.Dispatch<React.SetStateAction<GlossaryDraft>>;
   onSave: () => void;
   onCancel: () => void;
 }) {
@@ -1099,22 +1226,8 @@ function GlossaryEditForm({
   saveLabel,
   mobile,
 }: {
-  draft: {
-    term: string;
-    translation: string;
-    category: GlossaryEntry["category"];
-    gender: GlossaryEntry["gender"];
-    notes: string;
-  };
-  setDraft: React.Dispatch<
-    React.SetStateAction<{
-      term: string;
-      translation: string;
-      category: GlossaryEntry["category"];
-      gender: GlossaryEntry["gender"];
-      notes: string;
-    }>
-  >;
+  draft: GlossaryDraft;
+  setDraft: React.Dispatch<React.SetStateAction<GlossaryDraft>>;
   onSave: () => void;
   onCancel: () => void;
   saveLabel: string;
@@ -1192,6 +1305,13 @@ function GlossaryEditForm({
           placeholder="Context note (optional)"
           className="w-full bg-muted/50 border border-border rounded focus:border-foreground outline-none px-3 py-2.5 text-base"
         />
+        <input
+          type="text"
+          value={draft.tags}
+          onChange={(e) => setDraft((d) => ({ ...d, tags: e.target.value }))}
+          placeholder="Extra tags (comma separated): sect, technique, title…"
+          className="w-full bg-muted/50 border border-border rounded focus:border-foreground outline-none px-3 py-2.5 text-base"
+        />
         <div className="flex items-center gap-2 pt-1">
           <button
             type="button"
@@ -1218,9 +1338,9 @@ function GlossaryEditForm({
     );
   }
 
-  // Desktop: grid layout
+  // Desktop: two-row grid layout
   return (
-    <div onKeyDown={handleKey}>
+    <div onKeyDown={handleKey} className="space-y-3">
       <div className="grid grid-cols-12 gap-3 items-end">
         <input
           type="text"
@@ -1237,7 +1357,7 @@ function GlossaryEditForm({
             setDraft((d) => ({ ...d, translation: e.target.value }))
           }
           placeholder="English translation"
-          className="col-span-2 bg-transparent border-b border-border focus:border-foreground outline-none py-1.5 text-sm"
+          className="col-span-3 bg-transparent border-b border-border focus:border-foreground outline-none py-1.5 text-sm"
         />
         <select
           value={draft.category}
@@ -1247,7 +1367,8 @@ function GlossaryEditForm({
               category: e.target.value as GlossaryEntry["category"],
             }))
           }
-          className="col-span-1 bg-transparent border-b border-border focus:border-foreground outline-none py-1.5 text-xs"
+          className="col-span-2 bg-transparent border-b border-border focus:border-foreground outline-none py-1.5 text-xs"
+          title="Main tag (category)"
         >
           {CATEGORIES.map((c) => (
             <option key={c} value={c}>
@@ -1281,7 +1402,16 @@ function GlossaryEditForm({
           placeholder="Context note"
           className="col-span-2 bg-transparent border-b border-border focus:border-foreground outline-none py-1.5 text-xs"
         />
-        <div className="col-span-2 flex items-center justify-end gap-2">
+      </div>
+      <div className="grid grid-cols-12 gap-3 items-center">
+        <input
+          type="text"
+          value={draft.tags}
+          onChange={(e) => setDraft((d) => ({ ...d, tags: e.target.value }))}
+          placeholder="Extra tags (comma separated): sect, technique, title…"
+          className="col-span-9 bg-transparent border-b border-border focus:border-foreground outline-none py-1.5 text-xs"
+        />
+        <div className="col-span-3 flex items-center justify-end gap-2">
           <button
             type="button"
             onClick={onSave}
@@ -1315,6 +1445,7 @@ type ExtractedGlossaryItem = {
   translation?: string;
   category?: string;
   gender?: string | null;
+  tags?: unknown;
   notes?: string;
 };
 

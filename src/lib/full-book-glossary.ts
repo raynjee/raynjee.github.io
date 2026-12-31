@@ -1,5 +1,6 @@
 import type { Chapter, GlossaryEntry, ProviderConfig, ProviderId } from "./types";
 import { listGlossaryEntries, putGlossaryEntry } from "./db";
+import { normalizeTagList } from "./glossary";
 import { uid } from "./util";
 import { PROVIDERS } from "./translators/types";
 import { getProviderMeta } from "./translators/catalog";
@@ -10,9 +11,10 @@ export const FULL_BOOK_GLOSSARY_PROMPT = [
   "Extract an exhaustive terminology glossary from the supplied novel excerpt.",
   "Prioritize every character name, title, alias, location, organization, cultivation or magic term, difficult word, idiom, and slang expression.",
   "Return only a raw JSON array. Do not use markdown fences or commentary.",
-  "Each object must contain: term, translation, category, gender, notes.",
+  "Each object must contain: term, translation, category, gender, tags, notes.",
   "category must be exactly one of: character, location, word, slang.",
   "gender must be F, M, N, or null. Use null for non-character entries.",
+  "tags must be an array of short lowercase English labels such as sect, technique, title, item, creature, organization, family, or nickname. Use [] when none apply. Do not repeat the category as a tag.",
   "Keep translations consistent and natural for a published English edition.",
 ].join("\n");
 
@@ -21,6 +23,7 @@ type ExtractedItem = {
   translation?: string;
   category?: string;
   gender?: string | null;
+  tags?: unknown;
   notes?: string;
 };
 
@@ -140,6 +143,7 @@ export async function extractFullBookGlossary(options: {
             : "word";
           const gender =
             item.gender === "F" || item.gender === "M" || item.gender === "N" ? item.gender : null;
+          const tags = normalizeTagList(item.tags).filter((tag) => tag !== category);
           await putGlossaryEntry({
             id: `${bookId}:${uid("term")}`,
             bookId,
@@ -147,6 +151,7 @@ export async function extractFullBookGlossary(options: {
             translation,
             category,
             gender,
+            tags,
             notes: item.notes?.trim() ?? "",
             createdAt: timestamp,
             updatedAt: timestamp,
