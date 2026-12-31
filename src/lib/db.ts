@@ -6,6 +6,7 @@ import { encryptApiKey, decryptApiKey } from "./crypto";
 import {
   PROVIDER_ORDER,
   defaultProviders,
+  getApiKeys,
   getProviderMeta,
   isProviderId,
   normalizeModelFor,
@@ -333,9 +334,10 @@ export async function listBooks(): Promise<Book[]> {
   return all.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
-// True when this browser has any library data worth keeping in a sync
-// conflict. An empty browser can safely pull an existing cloud copy.
+// True when this browser has any library data or API keys worth keeping in
+// a sync conflict. An empty browser can safely pull an existing cloud copy.
 export async function hasLocalData(): Promise<boolean> {
+  if (hasSavedApiKeys()) return true;
   const d = await db();
   const counts = await Promise.all([
     tx<number>(d, "books", "readonly", (s) => s.count()),
@@ -744,6 +746,9 @@ export function loadProviderStatus(): ProviderStatus[] {
 export interface StudioBackup {
   version: 1;
   exportedAt: number;
+  // True only for the private cloud copy: providers then carry real API keys.
+  // Manual backups and older cloud copies leave keys out or mark them "[REDACTED]".
+  apiKeysIncluded?: boolean;
   books: Book[];
   chapters: Chapter[];
   translations: ChapterTranslation[];
@@ -754,7 +759,24 @@ export interface StudioBackup {
   providerStatus: ProviderStatus[];
 }
 
-export async function buildBackup(): Promise<StudioBackup> {
+// True when this browser holds at least one engine API key. Cloud sync uses
+// this to add keys to older cloud copies that left them out.
+export function hasSavedApiKeys(): boolean {
+  return loadSettings().providers.some((p) => getApiKeys(p).length > 0);
+}
+
+// True when a cloud snapshot carries real API keys. Older cloud copies redact
+// keys, so they do not count as data to pull into a fresh browser.
+export function backupHasApiKeys(backup: StudioBackup): boolean {
+  if (backup.apiKeysIncluded !== true) return false;
+  const providers = backup.settings?.providers;
+  if (!Array.isArray(providers)) return false;
+  return providers.some((p) => getApiKeys(p).length > 0);
+}
+
+export async function buildBackup(
+  options: { includeApiKeys?: boolean } = {},
+): Promise<StudioBackup> {
   const d = await db();
   const [books, chapters, translations, glossary, characters, versions] = await Promise.all([
     tx<Book[]>(d, "books", "readonly", (s) => s.getAll()),
@@ -767,17 +789,22 @@ export async function buildBackup(): Promise<StudioBackup> {
   // Only include user-created glossary entries — exclude the built-in
   // reference glossary (bookId === "ref:global") since those are hardcoded.
   const userGlossary = glossary.filter((e) => e.bookId !== "ref:global");
-  // Redact API keys from the exported settings so backups and cloud sync
-  // never leak credentials. Restore keeps the local keys in each browser.
+  // Manual JSON backups redact API keys so downloaded files never hold
+  // credentials. Signed-in cloud sync passes `includeApiKeys` to save the
+  // real keys in the user's private Supabase bucket.
+  const includeApiKeys = options.includeApiKeys === true;
   const safe = loadSettings();
-  safe.providers = safe.providers.map((p) => ({
-    ...p,
-    apiKey: p.apiKey ? "[REDACTED]" : "",
-    apiKeys: p.apiKeys ? p.apiKeys.map(() => "[REDACTED]") : undefined,
-  }));
+  if (!includeApiKeys) {
+    safe.providers = safe.providers.map((p) => ({
+      ...p,
+      apiKey: p.apiKey ? "[REDACTED]" : "",
+      apiKeys: p.apiKeys ? p.apiKeys.map(() => "[REDACTED]") : undefined,
+    }));
+  }
   return {
     version: 1,
     exportedAt: Date.now(),
+    apiKeysIncluded: includeApiKeys || undefined,
     books,
     chapters,
     translations,
@@ -822,9 +849,12 @@ export async function restoreBackup(
     });
     // Old cache entries must not mask restored edits.
     await clearTranslationCache();
-    // Backups redact API keys as "[REDACTED]". Keep the keys already saved
-    // in this browser instead of wiping them on every restore or cloud pull.
+    // Manual backups and older cloud copies redact API keys as "[REDACTED]"
+    // or leave them out. Keep the keys already saved in this browser for
+    // those. Cloud copies marked `apiKeysIncluded` carry the real keys, so
+    // apply them exactly, including keys the user cleared.
     const REDACTED = "[REDACTED]";
+    const keysIncluded = backup.apiKeysIncluded === true;
     const previous = loadSettings();
     const savedProviders = Array.isArray(backup.settings.providers)
       ? backup.settings.providers
@@ -833,6 +863,19 @@ export async function restoreBackup(
       const saved = savedProviders.find((p) => p && p.id === base.id);
       const local = previous.providers.find((p) => p.id === base.id);
       if (!saved) return local ?? base;
+      if (keysIncluded) {
+        const savedKey = typeof saved.apiKey === "string" ? saved.apiKey : "";
+        const savedExtra = Array.isArray(saved.apiKeys)
+          ? saved.apiKeys.filter((k): k is string => typeof k === "string" && k.trim().length > 0)
+          : [];
+        return {
+          ...base,
+          ...saved,
+          id: base.id,
+          apiKey: savedKey,
+          apiKeys: savedExtra.length > 0 ? savedExtra : undefined,
+        };
+      }
       const savedKey = saved.apiKey && saved.apiKey !== REDACTED ? saved.apiKey : "";
       const savedExtra = Array.isArray(saved.apiKeys)
         ? saved.apiKeys.filter((k): k is string => !!k && k !== REDACTED)

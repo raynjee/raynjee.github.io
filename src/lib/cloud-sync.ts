@@ -15,7 +15,14 @@
 
 import type { Session, SupabaseClient, User } from "@supabase/supabase-js";
 import { toast } from "sonner";
-import { buildBackup, hasLocalData, onDataChanged, restoreBackup } from "./db";
+import {
+  backupHasApiKeys,
+  buildBackup,
+  hasLocalData,
+  hasSavedApiKeys,
+  onDataChanged,
+  restoreBackup,
+} from "./db";
 import type { StudioBackup } from "./db";
 import { uid } from "./util";
 
@@ -588,7 +595,8 @@ function snapshotHasData(backup: StudioBackup): boolean {
     (backup.chapters?.length ?? 0) > 0 ||
     (backup.translations?.length ?? 0) > 0 ||
     (backup.glossary?.length ?? 0) > 0 ||
-    (backup.characters?.length ?? 0) > 0
+    (backup.characters?.length ?? 0) > 0 ||
+    backupHasApiKeys(backup)
   );
 }
 
@@ -723,7 +731,8 @@ async function pushSnapshot(
 ): Promise<CloudActionResult> {
   const seqBefore = localDirtySeq;
   const dirtyAtBefore = readDirtyAt();
-  const backup = await buildBackup();
+  // The cloud copy is private to the signed-in user, so it keeps API keys.
+  const backup = await buildBackup({ includeApiKeys: true });
   const revision = Math.max(currentState.remoteRevision, baseRevision, 0) + 1;
   const snapshot: CloudSnapshot = {
     version: 1,
@@ -895,6 +904,11 @@ async function doSync(reason: SyncReason): Promise<CloudActionResult> {
       currentState.remoteStamp = remote.stamp;
       persistState();
       if (dirtyNow) return await pushSnapshot(syncClient, userId, 0);
+      if (!remoteSnapshot.backup.apiKeysIncluded && hasSavedApiKeys()) {
+        // Older cloud copies left API keys out. Save this browser's keys now
+        // that the user is signed in.
+        return await pushSnapshot(syncClient, userId, remoteSnapshot.revision);
+      }
       pendingAvailableRevision = null;
       markSynced();
       return { ok: true, status: "noop", message: "Already up to date." };

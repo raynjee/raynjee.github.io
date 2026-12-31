@@ -38,7 +38,7 @@ const STEPS = [
     number: "02",
     icon: KeyRound,
     title: "Connect an AI engine",
-    body: "Add a key from Google AI Studio (Gemini), Groq, NVIDIA, or OpenRouter in Settings. For DeepSeek, run the free local helper with one click. Keys stay in this browser, encrypted at rest.",
+    body: "Add a key from Google AI Studio (Gemini), Groq, NVIDIA, or OpenRouter in Settings. For DeepSeek, run the free local helper with one click. Keys stay encrypted in this browser, and signed-in cloud sync saves them for your other browsers.",
   },
   {
     number: "03",
@@ -310,8 +310,9 @@ export default function Landing() {
             </h2>
             <p className="mt-3 text-sm sm:text-base text-background/70 leading-relaxed max-w-[62ch]">
               Pick Google AI Studio (Gemini), Groq, NVIDIA, OpenRouter, or DeepSeek in
-              Settings. The studio keeps your keys in this browser, rotates extra keys when
-              one hits a limit, and paces requests to stay inside free limits.
+              Settings. The studio saves your keys encrypted in this browser (and in your cloud
+              copy when you sign in), rotates extra keys when one hits a limit, and paces
+              requests to stay inside free limits.
             </p>
             <div className="mt-5 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-background/70">
               <span className="inline-flex items-center gap-1.5">

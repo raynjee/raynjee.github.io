@@ -50,8 +50,8 @@ const STEPS = [
           Settings
         </Link>
         . The studio also supports Groq, NVIDIA, and OpenRouter. DeepSeek runs with a
-        free helper on your computer and needs no key. Keys stay in this browser, and
-        all five engines work from this page.
+        free helper on your computer and needs no key. Keys stay encrypted in this browser,
+        and all five engines work from this page.
       </>
     ),
   },

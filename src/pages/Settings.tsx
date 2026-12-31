@@ -76,8 +76,9 @@ export default function SettingsPage() {
           <h1 className="font-display text-4xl sm:text-5xl tracking-tight mt-2">Settings</h1>
           <p className="text-muted-foreground mt-3 leading-relaxed">
             Connect your AI engine — Google AI Studio (Gemini), Groq, NVIDIA, OpenRouter, or
-            DeepSeek — and choose how the studio translates. Keys stay in this browser. Cloud
-            sync is admin only and keeps the library together across browsers.
+            DeepSeek — and choose how the studio translates. Keys stay encrypted in this
+            browser. Signed-in cloud sync (admin only) saves your keys and library across
+            browsers.
           </p>
         </header>
 
@@ -263,7 +264,7 @@ function EnginePanel({
       icon={<KeyRound className="w-5 h-5" strokeWidth={1.7} />}
       eyebrow="Step 1 · Translation engine"
       title="AI translation engines"
-      description="Pick the engine for translations and glossary work. Each engine keeps its own key, model, and limits. Only the active engine makes requests. Keys stay in this browser."
+      description="Pick the engine for translations and glossary work. Each engine keeps its own key, model, and limits. Only the active engine makes requests. Keys are saved in this browser, and in your cloud copy when you sign in."
     >
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5" role="tablist" aria-label="Translation engine">
         {PROVIDER_ORDER.map((id) => {
@@ -1106,7 +1107,7 @@ function BackupPanel() {
       icon={<Download className="w-5 h-5" strokeWidth={1.7} />}
       eyebrow="Storage"
       title="Backup & restore"
-      description="Download a JSON copy of your library, glossary, and translations. API keys are left out of the backup."
+      description="Download a JSON copy of your library, glossary, and translations. API keys are left out of this file; signed-in cloud sync saves them in your cloud copy."
     >
       <div className="flex flex-wrap items-center gap-3">
         <button

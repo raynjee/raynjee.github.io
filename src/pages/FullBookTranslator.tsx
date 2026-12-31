@@ -762,7 +762,8 @@ export default function FullBookTranslator() {
                   <div>
                     <div className="font-semibold text-sm">Add your {engine.meta.name} API key to start</div>
                     <p className="text-sm text-muted-foreground mt-0.5 leading-relaxed">
-                      {engine.meta.name} does the translating. The key stays in this browser.
+                      {engine.meta.name} does the translating. The key is saved encrypted in this
+                      browser, and in your cloud copy when you sign in.
                     </p>
                   </div>
                 </div>

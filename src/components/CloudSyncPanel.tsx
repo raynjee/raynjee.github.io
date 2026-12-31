@@ -117,7 +117,7 @@ export function CloudSyncPanel() {
               {adminOnly
                 ? "Only the admin can sign in. Cloud sync keeps books, translations, glossaries, and characters together across browsers."
                 : "Sign in on any browser to keep your books, translations, glossaries, and characters together. Synced to your own Supabase project."}{" "}
-              Engine API keys stay in each browser.
+              When you are signed in, your engine API keys are saved in your cloud copy too.
             </p>
           </div>
           <ChevronDown
@@ -654,7 +654,7 @@ function SignedIn({ view }: { view: CloudSyncView }) {
     const ok = await askConfirm({
       title: "Use the cloud copy?",
       description:
-        "This replaces all books, translations, glossaries, characters, and settings in this browser with the cloud copy. Engine API keys stay in this browser.",
+        "This replaces all books, translations, glossaries, characters, and settings in this browser with the cloud copy. Engine API keys from the cloud copy are applied too.",
       actionLabel: "Use cloud copy",
       destructive: true,
     });
@@ -855,7 +855,7 @@ function SignedIn({ view }: { view: CloudSyncView }) {
 
         <p className="mt-3 flex items-start gap-2 text-xs text-muted-foreground leading-relaxed">
           <ShieldCheck className="w-3.5 h-3.5 text-accent shrink-0 mt-0.5" strokeWidth={1.7} />
-          <span>Stored in your Supabase project. Engine API keys stay in this browser.</span>
+          <span>Stored in your private Supabase bucket, including engine API keys.</span>
         </p>
       </div>
     </div>

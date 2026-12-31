@@ -25,7 +25,7 @@ Based on the original [RaynETS](https://github.com/raynjee/raynjee.github.io) pr
   own built-in relay. DeepSeek requests go to the helper on your computer, one at a time.
 - **Local-first** — books, translations, glossaries, and settings stay in your browser
   (IndexedDB + localStorage). No studio server is needed. Optional email sign-in with
-  your own Supabase project keeps browsers in sync.
+  your own Supabase project keeps browsers in sync, including engine API keys.
 - **Light and dark themes**, responsive layout, and PWA support.
 
 ## Getting started
@@ -107,7 +107,8 @@ or from the Guide.
 
 Cloud sync keeps your library, translations, glossaries, characters, versions, and
 settings together across browsers. It uses email/password sign-in from your own free
-Supabase project. Engine API keys stay in each browser and are never uploaded.
+Supabase project. When you are signed in, engine API keys are saved in your private
+cloud copy too, so your other browsers get them.
 
 1. Create a project at [supabase.com](https://supabase.com/dashboard).
 2. In **Settings → Cloud sync**, copy the setup SQL and run it once in the Supabase SQL
@@ -139,8 +140,9 @@ IndexedDB. Typography: Fraunces, Inter, and JetBrains Mono.
 
 ## Privacy
 
-Your books and API keys are stored in your browser. If you turn on optional cloud sync,
-your library is also stored in your own Supabase project; API keys are never uploaded.
+Your books and API keys are stored in your browser. If you turn on optional cloud sync
+and sign in, your library and engine API keys are also stored in your private Supabase
+bucket. Downloaded JSON backups still leave API keys out.
 Translation requests go directly from your browser to Google AI Studio, Groq, or
 OpenRouter using your key. NVIDIA requests go
 through the studio's built-in relay (`/api/nvidia` on this site), which forwards them to

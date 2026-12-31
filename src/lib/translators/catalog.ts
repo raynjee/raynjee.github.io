@@ -57,7 +57,7 @@ export const PROVIDER_META: Record<ProviderId, ProviderMeta> = {
     keySteps: [
       "Open Google AI Studio and sign in with a Google account.",
       "Click Create API key and copy it.",
-      "Paste the key below. It is saved only in this browser.",
+      "Paste the key below. It is saved encrypted in this browser, and in your cloud copy when you sign in.",
     ],
     keyNote:
       "Optional. Keys from different Google projects have separate daily quotas. If one key reaches its limit, the studio tries the next key automatically.",
@@ -111,7 +111,7 @@ export const PROVIDER_META: Record<ProviderId, ProviderMeta> = {
     keySteps: [
       "Open the Groq Console and sign in.",
       "Open API Keys and create a key.",
-      "Paste the key below. It is saved only in this browser.",
+      "Paste the key below. It is saved encrypted in this browser, and in your cloud copy when you sign in.",
     ],
     keyNote:
       "Optional. Free limits apply to your whole Groq account, so extra keys share the same quota.",
@@ -153,7 +153,7 @@ export const PROVIDER_META: Record<ProviderId, ProviderMeta> = {
     keySteps: [
       "Sign in at build.nvidia.com.",
       "Open API Keys and create a key (it starts with nvapi-).",
-      "Paste the key below. It is saved only in this browser.",
+      "Paste the key below. It is saved encrypted in this browser, and in your cloud copy when you sign in.",
     ],
     keyNote: "Optional. Extra keys are tried when one is rate limited.",
     modelHint:
@@ -198,7 +198,7 @@ export const PROVIDER_META: Record<ProviderId, ProviderMeta> = {
     keySteps: [
       "Open OpenRouter and sign in.",
       "Open Keys and create a key.",
-      "Paste the key below. It is saved only in this browser.",
+      "Paste the key below. It is saved encrypted in this browser, and in your cloud copy when you sign in.",
     ],
     keyNote:
       "Optional. Extra keys are tried when one is rate limited. Free models are capped per account and per day.",
