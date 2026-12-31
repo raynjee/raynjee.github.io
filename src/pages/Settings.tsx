@@ -28,6 +28,7 @@ import {
   Zap,
 } from "lucide-react";
 import { StudioShell } from "@/components/StudioShell";
+import { Switch } from "@/components/ui/switch";
 import { DeepSeekHelperStatusPanel } from "@/components/DeepSeekHelperStatus";
 import { CloudSyncPanel } from "@/components/CloudSyncPanel";
 import {
@@ -1004,6 +1005,30 @@ function PreferencesPanel({
               {((settings.glossaryChunkDelayMs ?? 3000) / 1000).toFixed(1)}s
             </span>
           </div>
+        </PreferenceCard>
+
+        <PreferenceCard
+          title="Character scan after upload"
+          help={
+            settings.autoCharacterScan !== false
+              ? "One quick engine request reads the opening chapters when you add a book and saves the main characters to its glossary."
+              : "Off. Books are added without a character scan. You can still run Extract on the glossary page."
+          }
+        >
+          <label
+            htmlFor="auto-character-scan"
+            className="flex min-h-11 items-center justify-between gap-3 cursor-pointer"
+          >
+            <span className="text-sm text-muted-foreground">
+              {settings.autoCharacterScan !== false ? "On" : "Off"}
+            </span>
+            <Switch
+              id="auto-character-scan"
+              checked={settings.autoCharacterScan !== false}
+              onCheckedChange={(checked) => update({ autoCharacterScan: checked })}
+              aria-label="Extract glossary characters automatically after upload"
+            />
+          </label>
         </PreferenceCard>
       </div>
     </Panel>

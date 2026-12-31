@@ -113,7 +113,7 @@ const FAQ = [
   },
   {
     q: "What is a glossary and why use it?",
-    a: "A glossary lists names and terms with the English spelling you prefer. Add entries by hand or let your engine extract them. Tag each entry (Character, Location, Word, Slang, or your own tags) and filter the list by tag to keep it organized. Every translation request includes the glossary and requires the engine to use the listed translations, so characters and places stay consistent across chapters. After you change an entry, retranslate the chapter to apply it.",
+    a: "A glossary lists names and terms with the English spelling you prefer. Add entries by hand or let your engine extract them. Tag each entry (Character, Location, Word, Slang, or your own tags) and filter the list by tag to keep it organized. A quick scan also saves the main characters to the glossary right after you add a book. Every translation request includes the glossary and requires the engine to use the listed translations, so characters and places stay consistent across chapters. After you change an entry, retranslate the chapter to apply it.",
   },
   {
     q: "Can I listen to the book?",

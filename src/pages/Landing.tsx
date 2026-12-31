@@ -57,7 +57,7 @@ const FEATURES = [
   {
     icon: BookOpen,
     title: "Names that stay consistent",
-    body: "Extract character names, places, and special terms into a tag-organized glossary (Character, Location, Word, Slang, plus your own tags). Every translation request must follow it, with a built-in reference list too.",
+    body: "Add a book and a quick scan pulls its main characters into a tag-organized glossary (Character, Location, Word, Slang, plus your own tags). Extract more names, places, and terms when you need them. Every translation request must follow the glossary, with a built-in reference list too.",
   },
   {
     icon: Feather,

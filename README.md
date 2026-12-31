@@ -15,9 +15,11 @@ Based on the original [RaynETS](https://github.com/raynjee/raynjee.github.io) pr
 - **Reader & editor** — read the original and translation side by side, edit paragraphs,
   retranslate single lines, compare versions, and listen with browser text-to-speech.
 - **Glossary & tags** — extract names, places, slang, and difficult terms with
-  your engine, or add them by hand. Tag entries (Character, Location, Word, Slang, plus
-  your own tags) and filter the list by tag. Every translation request must follow the
-  glossary.
+  your engine, or add them by hand. When you add a book, a quick scan of the opening
+  chapters saves its main characters to the glossary automatically. Tag entries
+  (Character, Location, Word, Slang, plus your own tags) and filter the list by tag.
+  Every translation request must follow the glossary. Turn the automatic scan off in
+  Settings if you prefer.
 - **Five AI engines** — Google AI Studio (Gemini), Groq, NVIDIA, OpenRouter, and
   DeepSeek. The first four use your own API key; DeepSeek uses the free local helper
   below and needs no key. Add extra keys and the studio rotates them and paces requests

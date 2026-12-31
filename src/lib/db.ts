@@ -69,6 +69,7 @@ const DEFAULT_SETTINGS: StudioSettings = {
   geminiRpmLimit: recommendedRpmFor("gemini", getProviderMeta("gemini").defaultModel),
   glossaryChunkSize: 4000,
   glossaryChunkDelayMs: 3000,
+  autoCharacterScan: true,
   pauseOnError: false,
   themePref: "light",
   defaultReaderPrefs: { ...DEFAULT_READER_PREFS },
@@ -640,6 +641,20 @@ export async function clearVersions(bookId: string, chapterId: string): Promise<
 export async function putGlossaryEntry(entry: GlossaryEntry): Promise<void> {
   const d = await db();
   await tx(d, "glossary", "readwrite", (s) => s.put(entry));
+  notifyDataChanged("glossary");
+}
+
+// Save several entries in one transaction and notify listeners once.
+export async function putGlossaryEntries(entries: GlossaryEntry[]): Promise<void> {
+  if (entries.length === 0) return;
+  const d = await db();
+  await new Promise<void>((resolve, reject) => {
+    const t = d.transaction("glossary", "readwrite");
+    const s = t.objectStore("glossary");
+    t.oncomplete = () => resolve();
+    t.onerror = () => reject(t.error);
+    for (const entry of entries) s.put(entry);
+  });
   notifyDataChanged("glossary");
 }
 

@@ -18,6 +18,7 @@ import type { Book, Chapter, ChapterTranslation } from "@/lib/types";
 import { countWords, uid } from "@/lib/util";
 import { parseEpubFile } from "@/lib/epub";
 import { parseTextFile, parseDocxFile } from "@/lib/text-import";
+import { queueAutoCharacterScan } from "@/lib/auto-glossary";
 
 type LibraryTick = { t: number };
 
@@ -104,6 +105,7 @@ export async function importEpubFile(file: File): Promise<Book> {
   await putChapters(chapters);
   await putEpubBlob(book.id, parsed.blob);
   notifyLibraryChanged();
+  queueAutoCharacterScan(book);
   return book;
 }
 
@@ -146,6 +148,7 @@ export async function importTextFile(file: File): Promise<Book> {
   await putBook(book);
   await putChapters(chapters);
   notifyLibraryChanged();
+  queueAutoCharacterScan(book);
   return book;
 }
 

@@ -42,6 +42,7 @@ import {
   useLibrary,
 } from "@/hooks/use-library";
 import { listChapters, listGlossaryEntries, putBook, putChapters } from "@/lib/db";
+import { awaitAutoCharacterScan } from "@/lib/auto-glossary";
 import {
   buildSampleEpub,
   fetchTestEpubFile,
@@ -497,6 +498,7 @@ function ImportPanel({ onUploaded }: { onUploaded: () => Promise<void> }) {
   const [busy, setBusy] = useState(false);
   const [dragDepth, setDragDepth] = useState(0);
   const dragActive = dragDepth > 0;
+  const { settings } = useSettings();
 
   const isSupported = (f: File) =>
     /\.epub$/i.test(f.name) ||
@@ -604,6 +606,12 @@ function ImportPanel({ onUploaded }: { onUploaded: () => Promise<void> }) {
           </div>
         </div>
       </div>
+      {settings.autoCharacterScan !== false && (
+        <div className="border-t border-border px-4 py-2.5 flex items-center justify-center gap-1.5 text-[11px] text-muted-foreground leading-snug text-center">
+          <Sparkles className="w-3.5 h-3.5 text-accent shrink-0" strokeWidth={1.7} />
+          Main characters are added to the glossary after upload.
+        </div>
+      )}
     </div>
   );
 }
@@ -918,6 +926,7 @@ export function BookEditor({ bookId }: { bookId: string }) {
         source: book.language,
         target: "en",
       });
+      await awaitAutoCharacterScan(book.id);
       const glossary = await listGlossaryEntries(book.id);
       const result = await mgr.translateChapter({
         paragraphs: [text.trim()],
@@ -1257,6 +1266,7 @@ export function BookEditor({ bookId }: { bookId: string }) {
                   }));
                   items.push(...chapterItems);
                   if (items.length === 0) { setTranslatingMeta(false); return; }
+                  await awaitAutoCharacterScan(book.id);
                   const glossary = await listGlossaryEntries(book.id);
                   const result = await mgr.translateChapter({
                     paragraphs: items.map((i) => i.text),

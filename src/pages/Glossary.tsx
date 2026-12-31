@@ -26,7 +26,8 @@ import { StudioShell } from "@/components/StudioShell";
 import { DeepSeekWaitNotice } from "@/components/DeepSeekWaitNotice";
 import { useLibrary } from "@/hooks/use-library";
 import { useSettings } from "@/hooks/use-settings";
-import { listChapters, listGlossaryEntries, putGlossaryEntry, deleteGlossaryEntry } from "@/lib/db";
+import { listChapters, listGlossaryEntries, putGlossaryEntry, deleteGlossaryEntry, onDataChanged } from "@/lib/db";
+import { awaitAutoCharacterScan } from "@/lib/auto-glossary";
 import type { GlossaryEntry } from "@/lib/types";
 import {
   GLOSSARY_CATEGORIES as CATEGORIES,
@@ -36,6 +37,7 @@ import {
   glossaryTagLabel,
   normalizeTagList,
   parseTagInput,
+  termKey,
 } from "@/lib/glossary";
 import { getActiveEngine } from "@/lib/translators/types";
 import { isDeepSeekWaitAbort } from "@/lib/translators/deepseek-gate";
@@ -160,6 +162,32 @@ export default function Glossary() {
       setExtracting(true);
     }
   }, [reloadEntries]);
+
+  // Show entries from other writers (the automatic character scan after
+  // import, another tab, or cloud sync) without a manual reload.
+  useEffect(() => {
+    if (!bookId) return;
+    let active = true;
+    let timer: number | null = null;
+    const off = onDataChanged((store) => {
+      if (store !== "glossary") return;
+      if ((window as unknown as { __glossaryExtraction?: boolean }).__glossaryExtraction) return;
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        void listGlossaryEntries(bookId)
+          .then((list) => {
+            if (active) setEntries(list);
+          })
+          .catch(() => undefined);
+      }, 200);
+    });
+    return () => {
+      active = false;
+      if (timer !== null) window.clearTimeout(timer);
+      off();
+    };
+  }, [bookId]);
 
   // ── Start editing a row ──────────────────────────────────────────────
 
@@ -399,6 +427,12 @@ export default function Glossary() {
         return;
       }
 
+      // Wait for the automatic character scan so the full scan sees those
+      // names and does not add them twice. Load the saved entries so the
+      // table shows the scanned characters while this scan runs.
+      await awaitAutoCharacterScan(bookId);
+      await reloadEntries();
+
       // 3. Split paragraphs into chunks of ~CHUNK_CHARS, never cutting mid-paragraph.
       const chunks: string[] = [];
       let buf = "";
@@ -424,17 +458,23 @@ export default function Glossary() {
           ? resumeFrom
           : undefined;
       const completedSet = new Set(resume?.completedChunks ?? []);
-      const seen = new Set<string>(resume?.seenTerms ?? []);
+      const seen = new Set<string>((resume?.seenTerms ?? []).map(termKey));
       let totalSaved = resume?.totalSaved ?? 0;
       let chunkErrors = resume?.chunkErrors ?? 0;
       const now = Date.now();
       let delayMs = CHUNK_DELAY_MS; // adaptive — grows on 429, resets on success
       const extractionStartedAt = Date.now();
 
+      // Skip terms that are already in this book's glossary (manual entries,
+      // the automatic character scan, or an earlier extraction).
+      const existingEntries = await listGlossaryEntries(bookId);
+      for (const entry of existingEntries) {
+        if (entry.bookId === bookId) seen.add(termKey(entry.term));
+      }
+
       // If resuming, seed the table with already-persisted entries.
       if (resume) {
         await reloadEntries();
-        totalSaved = Math.max(totalSaved, entries.length);
       }
 
       // Initial guess: use configured delay (refined after first chunk completes).
@@ -504,8 +544,9 @@ export default function Glossary() {
               const term = (item.term ?? "").trim();
               const translation = (item.translation ?? "").trim();
               if (!term || !translation) continue;
-              if (seen.has(term)) continue;
-              seen.add(term);
+              const key = termKey(term);
+              if (seen.has(key)) continue;
+              seen.add(key);
               const category =
                 item.category != null && (CATEGORIES as string[]).includes(item.category)
                   ? item.category
@@ -602,12 +643,20 @@ export default function Glossary() {
         }
       }
 
-      // 6. All done — clear checkpoint.
+      // 6. All done — clear checkpoint and refresh the full list.
       clearCheckpoint();
+      await reloadEntries();
       setExtractProgress({ done: totalChunks, total: totalChunks, avgChunkMs: 0 });
 
       if (totalSaved === 0) {
-        toast.error("The AI returned no glossary entries across any chunk.");
+        const bookCount = (await listGlossaryEntries(bookId)).filter(
+          (entry) => entry.bookId === bookId,
+        ).length;
+        if (bookCount > 0) {
+          toast.message("Glossary scan finished. No new entries were found.");
+        } else {
+          toast.error("The AI returned no glossary entries across any chunk.");
+        }
         return;
       }
 
@@ -873,8 +922,9 @@ export default function Glossary() {
             <div className="mt-4 font-display text-xl sm:text-2xl">
               No glossary yet
             </div>
-            <p className="text-muted-foreground mt-2 max-w-[44ch] mx-auto text-sm leading-relaxed">
-              Click <strong>Extract from EPUB</strong> to have the AI scan the
+            <p className="text-muted-foreground mt-2 max-w-[52ch] mx-auto text-sm leading-relaxed">
+              A quick scan adds the main characters right after you upload a
+              book. Click <strong>Extract</strong> to have the AI scan the
               entire novel for characters, locations, slang, and difficult
               words — or add entries by hand. Use tags to organize them.
             </p>

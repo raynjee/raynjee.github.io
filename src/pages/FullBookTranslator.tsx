@@ -49,6 +49,7 @@ import { getActiveEngine, TranslationManager } from "@/lib/translators/types";
 import { fallbackModelLabel } from "@/lib/translators/catalog";
 import { buildTranslatedEpub } from "@/lib/epub";
 import { extractFullBookGlossary } from "@/lib/full-book-glossary";
+import { awaitAutoCharacterScan } from "@/lib/auto-glossary";
 import { SCENE_BREAK } from "@/lib/text-import";
 import type {
   Book,
@@ -407,6 +408,9 @@ export default function FullBookTranslator() {
     glossaryStopRef.current = false;
     setGlossaryProgress({ done: 0, total: 0, saved: 0, errors: 0 });
     try {
+      // Let the automatic character scan finish first so the full scan sees
+      // those names and does not save them twice.
+      await awaitAutoCharacterScan(book.id);
       const result = await extractFullBookGlossary({
         bookId: book.id,
         chapters,
@@ -485,6 +489,10 @@ export default function FullBookTranslator() {
     stopRef.current = false;
     setRunError(null);
     setStoppedNote(null);
+
+    // Wait for the quick character scan that starts after import so the first
+    // translated chapter already follows those names.
+    await awaitAutoCharacterScan(book.id);
 
     // Read the latest glossary right before the run so every chapter follows
     // entries the user just added or edited in another tab or page.
@@ -1405,7 +1413,11 @@ export default function FullBookTranslator() {
                   </div>
                   <p className="mt-3 text-sm text-muted-foreground leading-relaxed">
                     Let {engine.meta.name} scan the book and save names, places, and special terms
-                    with tags before you translate. Every translation request must follow these terms.
+                    with tags before you translate.
+                    {settings.autoCharacterScan !== false
+                      ? " A quick scan of the opening chapters adds the main characters as soon as you upload a book."
+                      : ""}{" "}
+                    Every translation request must follow these terms.
                   </p>
                   <button
                     type="button"

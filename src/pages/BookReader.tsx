@@ -35,6 +35,7 @@ import { StudioShell } from "@/components/StudioShell";
 import { DeepSeekWaitNotice } from "@/components/DeepSeekWaitNotice";
 import { useLibrary, notifyLibraryChanged, saveTranslation } from "@/hooks/use-library";
 import { listChapters, getChapter, getTranslation, listGlossaryEntries, onDataChanged } from "@/lib/db";
+import { awaitAutoCharacterScan } from "@/lib/auto-glossary";
 import type { Book, Chapter, ChapterTranslation, GlossaryEntry } from "@/lib/types";
 import { useSettings } from "@/hooks/use-settings";
 import { TranslationManager } from "@/lib/translators/types";
@@ -317,6 +318,8 @@ export default function BookReader() {
   const loadLatestGlossary = useCallback(async (): Promise<GlossaryEntry[]> => {
     if (!book) return glossaryEntries;
     try {
+      // Include characters from the quick scan that starts after import.
+      await awaitAutoCharacterScan(book.id);
       const fresh = await listGlossaryEntries(book.id);
       setGlossaryEntries(fresh);
       return fresh;

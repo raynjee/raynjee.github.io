@@ -66,6 +66,11 @@ export function entryTags(entry: Pick<GlossaryEntry, "category" | "tags">): stri
   return [...new Set(tags)];
 }
 
+/** Compare glossary terms without case or surrounding spaces. */
+export function termKey(term: string): string {
+  return term.trim().toLowerCase();
+}
+
 export function formatTags(tags?: string[]): string {
   return (tags ?? []).join(", ");
 }

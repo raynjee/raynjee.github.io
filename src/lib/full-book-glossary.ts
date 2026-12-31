@@ -1,6 +1,6 @@
 import type { Chapter, GlossaryEntry, ProviderConfig, ProviderId } from "./types";
 import { listGlossaryEntries, putGlossaryEntry } from "./db";
-import { normalizeTagList } from "./glossary";
+import { normalizeTagList, termKey } from "./glossary";
 import { uid } from "./util";
 import { PROVIDERS } from "./translators/types";
 import { getProviderMeta } from "./translators/catalog";
@@ -18,7 +18,7 @@ export const FULL_BOOK_GLOSSARY_PROMPT = [
   "Keep translations consistent and natural for a published English edition.",
 ].join("\n");
 
-type ExtractedItem = {
+export type ExtractedGlossaryItem = {
   term?: string;
   translation?: string;
   category?: string;
@@ -85,7 +85,7 @@ export async function extractFullBookGlossary(options: {
   const checkpoint = loadCheckpoint(checkpointKey, bookId, chunks.length, config.id, model);
   const completed = new Set(checkpoint?.completedChunks ?? []);
   const existing = await listGlossaryEntries(bookId);
-  const seen = new Set(existing.map((entry) => entry.term.trim()));
+  const seen = new Set(existing.map((entry) => termKey(entry.term)));
   let saved = checkpoint?.saved ?? 0;
   let errors = checkpoint?.chunkErrors ?? 0;
   let lastError: string | undefined;
@@ -136,8 +136,9 @@ export async function extractFullBookGlossary(options: {
         for (const item of extracted) {
           const term = item.term?.trim() ?? "";
           const translation = item.translation?.trim() ?? "";
-          if (!term || !translation || seen.has(term)) continue;
-          seen.add(term);
+          const key = termKey(term);
+          if (!term || !translation || seen.has(key)) continue;
+          seen.add(key);
           const category = ["character", "location", "word", "slang"].includes(item.category ?? "")
             ? (item.category as GlossaryEntry["category"])
             : "word";
@@ -257,7 +258,10 @@ function clearCheckpoint(key: string): void {
   }
 }
 
-function parseGlossaryResponse(raw: string): ExtractedItem[] {
+export function parseGlossaryResponse(
+  raw: string,
+  invalidMessage = "The AI returned glossary data that was not valid JSON. The studio will retry this part.",
+): ExtractedGlossaryItem[] {
   let text = raw.trim();
   const fenced = text.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
   if (fenced) text = fenced[1].trim();
@@ -268,12 +272,12 @@ function parseGlossaryResponse(raw: string): ExtractedItem[] {
   try {
     parsed = JSON.parse(text);
   } catch {
-    throw new Error("The AI returned glossary data that was not valid JSON. The studio will retry this part.");
+    throw new Error(invalidMessage);
   }
   if (!Array.isArray(parsed)) {
     throw new Error("Glossary response was not a JSON array.");
   }
-  return parsed as ExtractedItem[];
+  return parsed as ExtractedGlossaryItem[];
 }
 
 function sleep(ms: number): Promise<void> {
