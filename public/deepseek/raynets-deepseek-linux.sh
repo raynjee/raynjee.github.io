@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# RaynETS DeepSeek one-click setup for Linux.
+# Installs or updates the free Deepseek-API helper, signs in once, and runs it.
+
+set -u
+
+REPO_ZIP="https://github.com/sums001/Deepseek-API/archive/refs/heads/main.zip"
+REPO_API="https://api.github.com/repos/sums001/Deepseek-API/commits/main"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/raynets"
+APP_DIR="$DATA_DIR/Deepseek-API"
+VENV_DIR="$APP_DIR/.venv"
+LAUNCHER="$APP_DIR/raynets_launcher.py"
+
+say() { printf '\n==> %s\n' "$*"; }
+die() { printf '\n[ERROR] %s\n' "$*" >&2; exit 1; }
+
+SUDO=""
+if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+  SUDO="sudo"
+fi
+
+say "Checking Python 3.9 or newer"
+if ! command -v python3 >/dev/null 2>&1; then
+  say "Python 3 is missing. Trying to install it..."
+  if command -v apt-get >/dev/null 2>&1; then
+    $SUDO apt-get update -y && $SUDO apt-get install -y python3 python3-venv python3-pip
+  elif command -v dnf >/dev/null 2>&1; then
+    $SUDO dnf install -y python3 python3-pip
+  elif command -v pacman >/dev/null 2>&1; then
+    $SUDO pacman -Sy --noconfirm python python-pip
+  fi
+fi
+command -v python3 >/dev/null 2>&1 || die "Python 3.9 or newer is required. Install Python 3 with your package manager, then run this file again."
+python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' \
+  || die "Python 3.9 or newer is required. Found: $(python3 --version 2>&1)"
+
+if command -v curl >/dev/null 2>&1; then
+  DOWNLOADER="curl"
+elif command -v wget >/dev/null 2>&1; then
+  DOWNLOADER="wget"
+else
+  die "curl or wget is required to download the helper. Install one of them and run this file again."
+fi
+
+say "Downloading the latest DeepSeek helper"
+mkdir -p "$DATA_DIR" "$APP_DIR" || die "Could not create $APP_DIR."
+TMP_DIR="$(mktemp -d)" || die "Could not create a temporary folder."
+if [ "$DOWNLOADER" = "curl" ]; then
+  curl -fL --retry 3 "$REPO_ZIP" -o "$TMP_DIR/src.zip" \
+    || { rm -rf "$TMP_DIR"; die "Could not download Deepseek-API from GitHub. Check your internet connection."; }
+  VERSION="$(curl -fsSL -H "User-Agent: RaynETS-Setup" "$REPO_API" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("sha",""))' 2>/dev/null || true)"
+else
+  wget -O "$TMP_DIR/src.zip" "$REPO_ZIP" \
+    || { rm -rf "$TMP_DIR"; die "Could not download Deepseek-API from GitHub. Check your internet connection."; }
+  VERSION="$(wget -qO- --header="User-Agent: RaynETS-Setup" "$REPO_API" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("sha",""))' 2>/dev/null || true)"
+fi
+if ! python3 - "$TMP_DIR/src.zip" "$APP_DIR" <<'RAYNETS_UNZIP'
+import pathlib
+import shutil
+import sys
+import zipfile
+
+src = sys.argv[1]
+dest = pathlib.Path(sys.argv[2])
+with zipfile.ZipFile(src) as zf:
+    names = [n for n in zf.namelist() if not n.endswith("/")]
+    if not names or not any(n.endswith("/app.py") for n in names):
+        raise SystemExit("The download did not contain app.py.")
+    dest.mkdir(parents=True, exist_ok=True)
+    # Keep the saved sign-in, Python environment, and local settings; replace code.
+    keep = {".venv", "session", ".env"}
+    for entry in dest.iterdir():
+        if entry.name in keep:
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+    for name in names:
+        parts = pathlib.PurePosixPath(name).parts
+        if len(parts) < 2 or ".." in parts:
+            continue
+        target = dest.joinpath(*parts[1:])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(name) as source, open(target, "wb") as out:
+            shutil.copyfileobj(source, out)
+RAYNETS_UNZIP
+then
+  rm -rf "$TMP_DIR"
+  die "Could not unpack the Deepseek-API download. Run this file again."
+fi
+rm -rf "$TMP_DIR"
+if [ -n "$VERSION" ]; then
+  printf '%s\n' "$VERSION" > "$APP_DIR/.raynets-version"
+fi
+[ -f "$APP_DIR/app.py" ] || die "The Deepseek-API download did not contain app.py. Run this file again."
+
+say "Creating a private Python environment"
+if [ ! -x "$VENV_DIR/bin/python" ]; then
+  if ! python3 -m venv "$VENV_DIR" 2>/dev/null; then
+    say "The Python venv module is missing. Trying to install it..."
+    if command -v apt-get >/dev/null 2>&1; then
+      $SUDO apt-get update -y && $SUDO apt-get install -y python3-venv python3-pip
+    fi
+    python3 -m venv "$VENV_DIR" \
+      || die "Could not create a Python virtual environment. Install python3-venv (for example: sudo apt install python3-venv), then run this file again."
+  fi
+fi
+VENV_PY="$VENV_DIR/bin/python"
+
+say "Installing DeepSeek helper packages (first run takes a minute)"
+"$VENV_PY" -m pip install --disable-pip-version-check --quiet -r "$APP_DIR/requirements.txt" \
+  || die "Could not install the Python packages. Check your internet connection, then run this file again."
+
+say "Installing Chromium for DeepSeek sign-in (first run is a larger download)"
+if command -v apt-get >/dev/null 2>&1 && { [ -n "$SUDO" ] || [ "$(id -u)" -eq 0 ]; }; then
+  "$VENV_PY" -m playwright install --with-deps chromium \
+    || "$VENV_PY" -m playwright install chromium \
+    || die "Could not install Chromium. Run this file again when you are online."
+else
+  "$VENV_PY" -m playwright install chromium \
+    || die "Could not install Chromium. Run this file again when you are online."
+fi
+
+say "Writing the RaynETS launcher"
+cat > "$LAUNCHER" <<'RAYNETS_LAUNCHER'
+"""RaynETS launcher for the local DeepSeek helper.
+
+Starts the Deepseek-API server on http://127.0.0.1:8000, adds CORS headers
+for the RaynETS web app, and reports status at /raynets/status.
+"""
+from __future__ import annotations
+
+import json
+import os
+import socket
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+os.chdir(ROOT)
+HOST = "127.0.0.1"
+PORT = 8000
+
+ALLOWED_ORIGINS = [
+    "https://wnepubtranslator-ykjdxn.freebuff.site",
+    "https://wnepubtranslator-ykjdxn-preview.freebuff.site",
+    "https://raynjee.github.io",
+]
+ALLOWED_ORIGIN_RE = (
+    r"^(http://(localhost|127\.0\.0\.1)(:\d+)?"
+    r"|https://pv-[a-z0-9-]+\.freebuff\.site"
+    r"|https://[a-z0-9-]+\.agent37\.app)$"
+)
+
+
+class StatusMiddleware:
+    """Serve GET /raynets/status for the RaynETS Settings page."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and scope.get("method") == "GET":
+            if scope.get("path") == "/raynets/status":
+                version_file = ROOT / ".raynets-version"
+                version = (
+                    version_file.read_text(encoding="utf-8").strip()
+                    if version_file.is_file()
+                    else ""
+                )
+                body = json.dumps(
+                    {
+                        "app": "raynets-deepseek-helper",
+                        "version": version,
+                        "signed_in": (ROOT / "session" / "session.json").is_file(),
+                    }
+                ).encode("utf-8")
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 200,
+                        "headers": [
+                            (b"content-type", b"application/json"),
+                            (b"cache-control", b"no-store"),
+                        ],
+                    }
+                )
+                await send({"type": "http.response.body", "body": body})
+                return
+        await self.app(scope, receive, send)
+
+
+def port_in_use(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=0.6):
+            return True
+    except OSError:
+        return False
+
+
+def main() -> int:
+    if port_in_use(HOST, PORT):
+        print(
+            f"Port {PORT} is already in use. If the RaynETS DeepSeek helper is already "
+            "running, close its window before starting it again. Otherwise close the "
+            "other program and start the helper again."
+        )
+        return 1
+    try:
+        import uvicorn
+        from starlette.middleware.cors import CORSMiddleware
+        from server.api import app
+    except Exception as error:
+        print(f"Could not load the DeepSeek helper: {error}")
+        print("Run the RaynETS DeepSeek setup file again to repair the installation.")
+        return 1
+
+    wrapped = CORSMiddleware(
+        StatusMiddleware(app),
+        allow_origins=ALLOWED_ORIGINS,
+        allow_origin_regex=ALLOWED_ORIGIN_RE,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["*"],
+        allow_private_network=True,
+        max_age=600,
+    )
+
+    print()
+    print("RaynETS DeepSeek helper")
+    print(f"Local API: http://{HOST}:{PORT}/v1")
+    print("Keep this window open while you translate in RaynETS.")
+    print("If a browser window opens, sign in to chat.deepseek.com to refresh the session.")
+    print("Press Ctrl+C to stop.")
+    print()
+    try:
+        uvicorn.run(wrapped, host=HOST, port=PORT, log_level="info")
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+RAYNETS_LAUNCHER
+[ -f "$LAUNCHER" ] || die "Could not write the launcher file."
+
+say "Creating a helper starter and turning on start at sign-in"
+START_SCRIPT="$DATA_DIR/start-helper.sh"
+cat > "$START_SCRIPT" <<RAYNETS_START
+#!/usr/bin/env bash
+set -u
+cd "$APP_DIR" || exit 1
+if [ ! -f "session/session.json" ]; then
+  PYTHONUTF8=1 "$VENV_PY" -m deepseek.auth || true
+fi
+exec env PYTHONUTF8=1 "$VENV_PY" "$LAUNCHER"
+RAYNETS_START
+chmod +x "$START_SCRIPT"
+
+APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+AUTOSTART_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+mkdir -p "$APPS_DIR" "$AUTOSTART_DIR" 2>/dev/null || true
+cat > "$APPS_DIR/raynets-deepseek-helper.desktop" <<RAYNETS_DESKTOP
+[Desktop Entry]
+Type=Application
+Name=RaynETS DeepSeek Helper
+Comment=Start the local DeepSeek helper for RaynETS
+Exec=bash "$START_SCRIPT"
+Terminal=true
+Categories=Utility;
+RAYNETS_DESKTOP
+cat > "$AUTOSTART_DIR/raynets-deepseek-helper.desktop" <<RAYNETS_AUTOSTART
+[Desktop Entry]
+Type=Application
+Name=RaynETS DeepSeek Helper
+Exec=bash "$START_SCRIPT"
+Terminal=false
+X-GNOME-Autostart-enabled=true
+RAYNETS_AUTOSTART
+
+cd "$APP_DIR" || die "Could not enter $APP_DIR."
+if [ ! -f "$APP_DIR/session/session.json" ]; then
+  say "Opening DeepSeek sign-in. Sign in at chat.deepseek.com and pass the human check in the browser window."
+  PYTHONUTF8=1 "$VENV_PY" -m deepseek.auth \
+    || printf '\nSign-in was not finished. The helper opens the sign-in window again on the first request.\n'
+else
+  say "Found a saved DeepSeek sign-in."
+fi
+
+say "Starting the DeepSeek helper. Keep this window open while you translate."
+printf 'Start it again from your app list: RaynETS DeepSeek Helper. It also starts when you sign in.\n'
+exec env PYTHONUTF8=1 "$VENV_PY" "$LAUNCHER"

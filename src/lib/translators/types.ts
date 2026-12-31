@@ -1,0 +1,845 @@
+// Provider abstraction for the translation pipeline.
+// The studio can translate with Google AI Studio (Gemini), Groq, NVIDIA,
+// OpenRouter, or DeepSeek. One engine is active at a time and cache entries
+// are per engine.
+
+import type {
+  GlossaryEntry,
+  ProviderConfig,
+  ProviderId,
+  ProviderStatus,
+  Quality,
+  SourceLanguage,
+} from "../types";
+import { countWords, detectLanguage, sha256Hex } from "../util";
+import {
+  getProviderConfig,
+  getProviderMeta,
+  hasApiKey,
+  normalizeModelFor,
+  type ModelOption,
+} from "./catalog";
+import {
+  callGemini,
+  callGeminiRaw,
+  hasGeminiKey,
+  listGeminiModels,
+  normalizeGeminiModel,
+  testGemini,
+} from "./gemini";
+import {
+  callOpenAI,
+  callOpenAIRaw,
+  listOpenAIModels,
+  testOpenAI,
+  type OpenAICompatId,
+} from "./openai-compat";
+import { isDeepSeekWaitAbort } from "./deepseek-gate";
+import { recordEngineSpeed } from "./speed";
+
+export type { ModelOption } from "./catalog";
+
+export interface RawRequest {
+  system: string;
+  user: string;
+  temperature?: number;
+  maxOutputTokens?: number;
+  /** Cancels a DeepSeek request that is still waiting for its turn. */
+  signal?: AbortSignal;
+}
+
+export interface TranslateRequest {
+  paragraphs: string[];
+  source: SourceLanguage;
+  target: "en";
+  quality: Quality;
+  contextHint?: string;
+  glossary?: GlossaryEntry[];
+  /** Cancels a DeepSeek request that is still waiting for its turn. */
+  signal?: AbortSignal;
+}
+
+export interface TranslateResult {
+  provider: ProviderId;
+  paragraphs: string[];
+  cachedCount: number;
+}
+
+export interface ProviderClient {
+  id: ProviderId;
+  name: string;
+  hasKey(cfg: ProviderConfig | undefined | null): boolean;
+  normalizeModel(model?: string): string;
+  translate(cfg: ProviderConfig, req: TranslateRequest): Promise<Omit<TranslateResult, "provider">>;
+  testConnection(cfg: ProviderConfig): Promise<{
+    ok: boolean;
+    message: string;
+  }>;
+  /** Single system + user prompt call. Used by glossary extraction. */
+  callRaw(cfg: ProviderConfig, req: RawRequest): Promise<string>;
+  listModels(cfg: ProviderConfig): Promise<ModelOption[]>;
+}
+
+function openAIProvider(id: OpenAICompatId): ProviderClient {
+  const meta = getProviderMeta(id);
+  return {
+    id,
+    name: meta.name,
+    // DeepSeek runs through a local helper and needs no API key.
+    hasKey: meta.requiresKey ? (cfg) => hasApiKey(cfg) : () => true,
+    normalizeModel: (model) => normalizeModelFor(id, model),
+    translate: (cfg, req) => callOpenAI(id, cfg, req),
+    testConnection: (cfg) => testOpenAI(id, cfg),
+    callRaw: (cfg, req) => callOpenAIRaw(id, cfg, req),
+    listModels: (cfg) => listOpenAIModels(id, cfg),
+  };
+}
+
+export const PROVIDERS: Record<ProviderId, ProviderClient> = {
+  gemini: {
+    id: "gemini",
+    name: getProviderMeta("gemini").name,
+    hasKey: hasGeminiKey,
+    normalizeModel: normalizeGeminiModel,
+    translate: callGemini,
+    testConnection: testGemini,
+    callRaw: callGeminiRaw,
+    listModels: listGeminiModels,
+  },
+  groq: openAIProvider("groq"),
+  nvidia: openAIProvider("nvidia"),
+  openrouter: openAIProvider("openrouter"),
+  deepseek: openAIProvider("deepseek"),
+};
+
+/** Resolve the active engine, its config, and whether a key is saved. */
+export function getActiveEngine(settings: {
+  providers: ProviderConfig[];
+  activeProvider: ProviderId;
+}) {
+  const meta = getProviderMeta(settings.activeProvider);
+  const cfg = getProviderConfig(settings.providers, meta.id);
+  const client = PROVIDERS[meta.id];
+  return {
+    id: meta.id,
+    meta,
+    cfg,
+    client,
+    ready: client.hasKey(cfg),
+    model: client.normalizeModel(cfg?.model),
+  };
+}
+
+// ── Manager: chunking, retries, caching ──────────────────────────────────
+
+export interface ManagerOptions {
+  providers: ProviderConfig[];
+  preferred?: ProviderId;
+  parallelRequests?: number;
+  pauseOnError: boolean;
+  quality: Quality;
+  source: SourceLanguage;
+  target: "en";
+}
+
+export interface ManagedProgress {
+  done: number;
+  total: number;
+  provider: ProviderId | null;
+  index: number;
+}
+
+const CHUNK_CHARS = 3_000;
+const MAX_ATTEMPTS = 3;
+
+class TranslationMemory {
+  async get(key: string): Promise<string | null> {
+    const entry = await (await import("../db")).getCachedTranslation(key);
+    return entry?.translated ?? null;
+  }
+  async put(key: string, translated: string, provider: ProviderId) {
+    const { putCachedTranslation, trimCache } = await import("../db");
+    await putCachedTranslation({
+      key,
+      translated,
+      provider,
+      cachedAt: Date.now(),
+    });
+    if (Math.random() < 0.01) void trimCache();
+  }
+  static async cacheKey(
+    text: string,
+    target: string,
+    quality: Quality,
+    provider: ProviderId,
+    glossary?: GlossaryEntry[],
+  ): Promise<string> {
+    const gHash =
+      glossary && glossary.length > 0
+        ? glossary
+            .map((e) => `${e.term}=${e.translation}`)
+            .sort()
+            .join(",")
+        : "";
+    return sha256Hex(`${provider}|${quality}|${target}|${gHash}|${text}`);
+  }
+}
+
+interface ProviderError extends Error {
+  status?: number;
+  retryAfterMs?: number;
+  fatal?: boolean;
+}
+
+export class TranslationManager {
+  private opts: ManagerOptions;
+  private mem = new TranslationMemory();
+  private status: ProviderStatus;
+  private pauseRequested = false;
+  /** Set when the caller abandons the run (for example, leaving the page). */
+  private stopRequested = false;
+  /** Aborts DeepSeek requests that are still waiting for a rate slot. */
+  private waitAbort = new AbortController();
+  /** Set when the active engine cannot serve more requests in this run. */
+  private blockedMessage: string | null = null;
+  private blockedUntil = 0;
+  private readonly providerId: ProviderId;
+  private readonly client: ProviderClient;
+
+  constructor(opts: ManagerOptions) {
+    this.opts = opts;
+    this.providerId = opts.preferred && PROVIDERS[opts.preferred] ? opts.preferred : "gemini";
+    this.client = PROVIDERS[this.providerId];
+    this.status = {
+      id: this.providerId,
+      name: this.client.name,
+      ok: null,
+      message: null,
+      rateLimitedUntil: null,
+      lastUsed: null,
+      callCount: 0,
+      errorCount: 0,
+    };
+  }
+
+  pause() {
+    this.pauseRequested = true;
+    this.waitAbort.abort();
+  }
+
+  resume() {
+    if (!this.pauseRequested) return;
+    this.pauseRequested = false;
+    this.waitAbort = new AbortController();
+  }
+
+  isPaused() {
+    return this.pauseRequested;
+  }
+
+  /** Stop after the request that is already in flight. Waiting requests cancel. */
+  stop() {
+    this.stopRequested = true;
+    this.pauseRequested = false;
+    this.waitAbort.abort();
+  }
+
+  isStopped() {
+    return this.stopRequested;
+  }
+
+  statuses(): ProviderStatus[] {
+    return [{ ...this.status, rateLimitedUntil: this.blockedUntil || null }];
+  }
+
+  async testAll(): Promise<ProviderStatus[]> {
+    const cfg = this.cfg();
+    if (cfg) {
+      const res = await this.client.testConnection(cfg);
+      this.status.ok = res.ok;
+      this.status.message = res.message;
+    }
+    return this.statuses();
+  }
+
+  private cfg(): ProviderConfig | undefined {
+    return this.opts.providers.find((p) => p.id === this.providerId);
+  }
+
+  private missingKeyMessage(): string {
+    return `Add your ${this.client.name} API key in Settings before translating.`;
+  }
+
+  private isBlocked(): string | null {
+    if (!this.blockedMessage) return null;
+    if (this.blockedUntil === 0 || Date.now() > this.blockedUntil) {
+      this.blockedMessage = null;
+      this.blockedUntil = 0;
+      return null;
+    }
+    return this.blockedMessage;
+  }
+
+  async translateChapter(args: {
+    paragraphs: string[];
+    contextHint?: string;
+    onProgress?: (p: ManagedProgress) => void;
+    onPartialRows?: (rows: (string | null)[]) => void;
+    checkPause?: () => Promise<void>;
+    glossary?: GlossaryEntry[];
+    skipCache?: boolean;
+  }): Promise<{
+    rows: string[];
+    provider: ProviderId | null;
+    failed: boolean;
+    error?: string;
+    stopped?: boolean;
+  }> {
+    const total = args.paragraphs.length;
+    const rows: string[] = Array(total).fill("");
+    if (total === 0) {
+      return { rows, provider: this.providerId, failed: false };
+    }
+    if (this.stopRequested) {
+      return { rows, provider: null, failed: true, stopped: true, error: "Stopped." };
+    }
+
+    const cfg = this.cfg();
+    const blocked = this.isBlocked();
+    if (!cfg || !this.client.hasKey(cfg)) {
+      const error = this.missingKeyMessage();
+      args.onProgress?.({ done: 0, total, provider: null, index: 0 });
+      return { rows, provider: null, failed: true, error };
+    }
+    if (blocked) {
+      args.onProgress?.({ done: 0, total, provider: null, index: 0 });
+      return { rows, provider: null, failed: true, error: blocked };
+    }
+
+    args.onProgress?.({ done: 0, total, provider: null, index: 0 });
+    if (this.pauseRequested) {
+      await waitForResume(() => this.pauseRequested, () => args.checkPause?.());
+    }
+    if (this.stopRequested) {
+      return { rows, provider: null, failed: true, stopped: true, error: "Stopped." };
+    }
+
+    const chunks = buildChunks(args.paragraphs, CHUNK_CHARS);
+    let doneCount = 0;
+    let failed = false;
+    let lastError: string | undefined;
+    const stoppedResult = () => ({
+      rows,
+      provider: this.providerId,
+      failed: false,
+      stopped: true,
+    });
+
+    for (const chunk of chunks) {
+      if (this.stopRequested) return stoppedResult();
+      if (this.pauseRequested) {
+        await waitForResume(() => this.pauseRequested, () => args.checkPause?.());
+      }
+      if (this.stopRequested) return stoppedResult();
+      if (args.checkPause) await args.checkPause();
+      if (this.stopRequested) return stoppedResult();
+
+      const chunkResult = await this.translateParagraphs(
+        chunk.paragraphs,
+        args.contextHint,
+        args.glossary,
+        args.skipCache,
+      );
+      for (let k = 0; k < chunk.paragraphs.length; k++) {
+        rows[chunk.startIdx + k] = chunkResult.rows[k] ?? "";
+      }
+      if (chunkResult.failed) {
+        failed = true;
+        if (chunkResult.error) lastError = chunkResult.error;
+      }
+      doneCount += chunk.paragraphs.length;
+      args.onProgress?.({
+        done: doneCount,
+        total,
+        provider: chunkResult.provider,
+        index: chunk.startIdx,
+      });
+      args.onPartialRows?.([...rows]);
+      if (this.stopRequested) return stoppedResult();
+    }
+
+    return {
+      rows,
+      provider: failed && rows.every((r) => !r.trim()) ? null : this.providerId,
+      failed,
+      error: lastError,
+    };
+  }
+
+  /** Translate a list of paragraphs. Splits a failed chunk to salvage text. */
+  private async translateParagraphs(
+    paragraphs: string[],
+    contextHint?: string,
+    glossary?: GlossaryEntry[],
+    skipCache?: boolean,
+  ): Promise<{
+    rows: string[];
+    provider: ProviderId | null;
+    failed: boolean;
+    error?: string;
+    stopped?: boolean;
+  }> {
+    const rows: string[] = Array(paragraphs.length).fill("");
+    if (this.stopRequested) {
+      return { rows, provider: null, failed: true, stopped: true, error: "Stopped." };
+    }
+    const blocked = this.isBlocked();
+    if (blocked) {
+      return { rows, provider: null, failed: true, error: blocked };
+    }
+
+    const cfg = this.cfg();
+    if (!cfg || !this.client.hasKey(cfg)) {
+      return {
+        rows,
+        provider: null,
+        failed: true,
+        error: this.missingKeyMessage(),
+      };
+    }
+
+    // 1. Translation memory lookup. Scene breaks, blank lines, and symbol-only
+    // lines are passed through untouched — the engine never needs to see them.
+    const missing: number[] = [];
+    for (let i = 0; i < paragraphs.length; i++) {
+      if (isSkippableParagraph(paragraphs[i])) {
+        rows[i] = paragraphs[i];
+        continue;
+      }
+      if (skipCache) {
+        missing.push(i);
+        continue;
+      }
+      const key = await TranslationMemory.cacheKey(
+        paragraphs[i],
+        this.opts.target,
+        this.opts.quality,
+        this.providerId,
+        glossary,
+      );
+      const cached = await this.mem.get(key);
+      if (cached && isUsableTranslation(paragraphs[i], cached)) {
+        rows[i] = cached;
+      } else {
+        missing.push(i);
+      }
+    }
+    if (missing.length === 0) {
+      return { rows, provider: this.providerId, failed: false };
+    }
+
+    // 2. Call the active engine with bounded retries.
+    let lastError = `${this.client.name} could not translate this section.`;
+    let lastStatus = 0;
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      if (this.stopRequested) {
+        return { rows, provider: null, failed: true, stopped: true, error: "Stopped." };
+      }
+      if (this.pauseRequested) {
+        await waitForResume(() => this.pauseRequested, () => undefined);
+      }
+      if (this.stopRequested) {
+        return { rows, provider: null, failed: true, stopped: true, error: "Stopped." };
+      }
+      try {
+        const source = resolveSourceLanguage(
+          this.opts.source,
+          missing.map((i) => paragraphs[i]),
+        );
+        const speedStartedAt =
+          typeof performance !== "undefined" ? performance.now() : Date.now();
+        const res = await this.client.translate(cfg, {
+          paragraphs: missing.map((i) => paragraphs[i]),
+          source,
+          target: this.opts.target,
+          quality: this.opts.quality,
+          contextHint,
+          glossary,
+          signal: this.waitAbort.signal,
+        });
+
+        if (res.paragraphs.length !== missing.length) {
+          throw makeProviderError(
+            `${this.client.name} returned ${res.paragraphs.length} paragraph(s) for ${missing.length} source paragraph(s).`,
+            { status: 502 },
+          );
+        }
+
+        // Save how fast this engine answered, for the speed comparison.
+        const speedElapsed =
+          (typeof performance !== "undefined" ? performance.now() : Date.now()) -
+          speedStartedAt;
+        const sourceTexts = missing.map((i) => paragraphs[i]);
+        recordEngineSpeed({
+          provider: this.providerId,
+          model: this.client.normalizeModel(cfg.model),
+          durationMs: speedElapsed,
+          chars: sourceTexts.reduce((total, text) => total + text.trim().length, 0),
+          words: sourceTexts.reduce((total, text) => total + countWords(text), 0),
+        });
+
+        const usable: string[] = [];
+        const bad: number[] = [];
+        for (let k = 0; k < missing.length; k++) {
+          const sourceText = paragraphs[missing[k]];
+          const translated = res.paragraphs[k]?.trim() ?? "";
+          if (isUsableTranslation(sourceText, translated)) {
+            usable[k] = translated;
+          } else {
+            bad.push(k);
+          }
+        }
+
+        if (usable.length === 0 && bad.length > 0) {
+          throw makeProviderError(
+            `${this.client.name} returned text that still contained the source language.`,
+            { status: 422 },
+          );
+        }
+
+        // Store good rows in memory and results.
+        for (let k = 0; k < missing.length; k++) {
+          if (bad.includes(k)) continue;
+          const sourceText = paragraphs[missing[k]];
+          rows[missing[k]] = usable[k];
+          try {
+                          const key = await TranslationMemory.cacheKey(
+                sourceText,
+                this.opts.target,
+                this.opts.quality,
+                this.providerId,
+                glossary,
+              );
+              await this.mem.put(key, usable[k], this.providerId);
+          } catch {
+            // Cache failures never block translation output.
+          }
+        }
+
+        this.status.ok = bad.length === 0;
+        this.status.message = bad.length === 0 ? "OK" : `${bad.length} row(s) rejected`;
+        this.status.callCount++;
+        this.status.lastUsed = Date.now();
+
+        if (bad.length > 0) {
+          // Try the rejected paragraphs one at a time so one hard line does not
+          // spoil the whole chapter.
+          const singleResults = await Promise.all(
+            bad.map((k) => this.retrySingle(paragraphs[missing[k]], contextHint, glossary)),
+          );
+          if (this.stopRequested) {
+            return { rows, provider: null, failed: true, stopped: true, error: "Stopped." };
+          }
+          let stillBad = 0;
+          for (let s = 0; s < bad.length; s++) {
+            const k = bad[s];
+            const single = singleResults[s];
+            if (single) {
+              rows[missing[k]] = single;
+              const key = await TranslationMemory.cacheKey(
+                paragraphs[missing[k]],
+                this.opts.target,
+                this.opts.quality,
+                this.providerId,
+                glossary,
+              );
+              await this.mem.put(key, single, this.providerId);
+            } else {
+              stillBad++;
+            }
+          }
+          if (stillBad > 0) {
+            this.status.ok = false;
+            this.status.errorCount++;
+            return {
+              rows,
+              provider: this.providerId,
+              failed: true,
+              error: `${stillBad} paragraph(s) could not be translated cleanly. Open the chapter in the reader to retry them.`,
+            };
+          }
+        }
+
+        return { rows, provider: this.providerId, failed: false };
+      } catch (err) {
+        if (isDeepSeekWaitAbort(err)) {
+          if (this.stopRequested) {
+            return { rows, provider: null, failed: true, stopped: true, error: "Stopped." };
+          }
+          if (this.pauseRequested) {
+            await waitForResume(() => this.pauseRequested, () => undefined);
+          }
+          if (this.stopRequested) {
+            return { rows, provider: null, failed: true, stopped: true, error: "Stopped." };
+          }
+          // Retry the same attempt after Pause or Stop cancelled the wait.
+          attempt--;
+          continue;
+        }
+        const apiErr = err as ProviderError;
+        lastError = describeError(err);
+        lastStatus = apiErr.status ?? 0;
+        this.status.ok = false;
+        this.status.message = lastError;
+        this.status.errorCount++;
+        await logCall({
+          provider: this.providerId,
+          ok: false,
+          status: lastStatus,
+          message: lastError,
+        });
+
+        if (apiErr.fatal) {
+          this.blockedMessage = lastError;
+          this.blockedUntil = 0;
+          return { rows, provider: null, failed: true, error: lastError };
+        }
+
+        if (this.stopRequested) {
+          return { rows, provider: null, failed: true, stopped: true, error: "Stopped." };
+        }
+
+        const retryable =
+          lastStatus === 0 ||
+          lastStatus === 408 ||
+          lastStatus === 413 ||
+          lastStatus === 422 ||
+          lastStatus === 429 ||
+          lastStatus >= 500;
+        if (!retryable) {
+          return { rows, provider: null, failed: true, error: lastError };
+        }
+
+        const dailyLimit = /daily/i.test(lastError);
+        if (dailyLimit) {
+          this.blockedMessage = lastError;
+          this.blockedUntil = Date.now() + 60_000;
+          return { rows, provider: null, failed: true, error: lastError };
+        }
+
+        if (attempt < MAX_ATTEMPTS) {
+          // Per-minute rate limits are recoverable: wait for the advised delay
+          // (or a short backoff) and try the same section again.
+          const suggested = apiErr.retryAfterMs ?? (lastStatus === 429 ? 5_000 : 1_200 * attempt);
+          const delay = Math.min(Math.max(suggested, 500), 30_000);
+          await sleep(delay);
+          continue;
+        }
+
+        if (lastStatus === 429) {
+          // Still limited after retries — stop hammering the engine in this run.
+          this.blockedMessage = lastError;
+          this.blockedUntil = Date.now() + 30_000;
+          return { rows, provider: null, failed: true, error: lastError };
+        }
+      }
+    }
+
+    if (this.stopRequested) {
+      return { rows, provider: null, failed: true, stopped: true, error: "Stopped." };
+    }
+
+    // 3. Still failing. Split a multi-paragraph chunk and try each half.
+    if (paragraphs.length > 1) {
+      const mid = Math.ceil(paragraphs.length / 2);
+      const left = await this.translateParagraphs(
+        paragraphs.slice(0, mid),
+        contextHint,
+        glossary,
+        skipCache,
+      );
+      const right = await this.translateParagraphs(
+        paragraphs.slice(mid),
+        contextHint,
+        glossary,
+        skipCache,
+      );
+      const combined = [...left.rows, ...right.rows];
+      const anyFailed = left.failed || right.failed;
+      return {
+        rows: combined,
+        provider: this.providerId,
+        failed: anyFailed,
+        error: left.error ?? right.error ?? lastError,
+      };
+    }
+
+    return { rows, provider: null, failed: true, error: lastError };
+  }
+
+  private async retrySingle(
+    text: string,
+    contextHint?: string,
+    glossary?: GlossaryEntry[],
+  ): Promise<string | null> {
+    for (;;) {
+      if (this.stopRequested) return null;
+      if (this.pauseRequested) {
+        await waitForResume(() => this.pauseRequested, () => undefined);
+      }
+      if (this.stopRequested) return null;
+      const cfg = this.cfg();
+      if (!cfg || !this.client.hasKey(cfg) || this.isBlocked()) return null;
+      try {
+        const res = await this.client.translate(cfg, {
+          paragraphs: [text],
+          source: resolveSourceLanguage(this.opts.source, [text]),
+          target: this.opts.target,
+          quality: this.opts.quality,
+          contextHint: contextHint ? `${contextHint} Translate this single paragraph carefully.` : undefined,
+          glossary,
+          signal: this.waitAbort.signal,
+        });
+        const translated = res.paragraphs[0]?.trim() ?? "";
+        return isUsableTranslation(text, translated) ? translated : null;
+      } catch (err) {
+        if (!isDeepSeekWaitAbort(err)) return null;
+      }
+    }
+  }
+}
+
+function buildChunks(
+  paragraphs: string[],
+  maxChars: number,
+): Array<{ startIdx: number; paragraphs: string[] }> {
+  const chunks: Array<{ startIdx: number; paragraphs: string[] }> = [];
+  let buf: string[] = [];
+  let bufStart = 0;
+  let bufChars = 0;
+  for (let i = 0; i < paragraphs.length; i++) {
+    const len = paragraphs[i].length;
+    if (buf.length > 0 && bufChars + len > maxChars) {
+      chunks.push({ startIdx: bufStart, paragraphs: buf });
+      buf = [];
+      bufChars = 0;
+      bufStart = i;
+    }
+    buf.push(paragraphs[i]);
+    bufChars += len;
+  }
+  if (buf.length > 0) chunks.push({ startIdx: bufStart, paragraphs: buf });
+  return chunks;
+}
+
+function isSkippableParagraph(text: string): boolean {
+  if (!text?.trim()) return true;
+  if (text.includes("SCENE_BREAK")) return true;
+  return !/[\p{L}\p{N}]/u.test(text);
+}
+
+function resolveSourceLanguage(
+  configured: SourceLanguage,
+  paragraphs: string[],
+): SourceLanguage {
+  const detected = detectLanguage(paragraphs.join("\n\n").slice(0, 8000));
+  if (detected === "zh" || detected === "ja" || detected === "ko") return detected;
+  if (configured === "en" && detected !== "en") return "auto";
+  return configured;
+}
+
+function isUsableTranslation(source: string, translated: string | undefined): translated is string {
+  if (!translated?.trim()) return false;
+  if (looksLikeSsePayload(translated)) return false;
+  const sourceTrimmed = normalizeForComparison(source);
+  const translatedTrimmed = normalizeForComparison(translated);
+  if (!sourceTrimmed || !translatedTrimmed) return false;
+  const sourceIsCjk = containsCjk(source);
+  if (!sourceIsCjk) return true;
+  if (translatedTrimmed === sourceTrimmed) return false;
+  const sourceCjk = countCjk(source);
+  const translatedCjk = countCjk(translated);
+  // Near-zero tolerance for CJK in English output. Allow at most 2 CJK chars
+  // (a romanization edge case) and never more than 5% of the source density.
+  const maxAllowed = Math.min(2, Math.ceil(sourceCjk * 0.05));
+  return translatedCjk <= maxAllowed;
+}
+
+function normalizeForComparison(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function looksLikeSsePayload(text: string): boolean {
+  return (
+    /(?:^|\n)\s*data:\s*(?:\{|\[DONE\])/m.test(text) ||
+    /^\[DONE\]$/i.test(text.trim())
+  );
+}
+
+function containsCjk(text: string): boolean {
+  return /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/.test(text);
+}
+
+function countCjk(text: string): number {
+  return text.match(/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/g)?.length ?? 0;
+}
+
+function makeProviderError(
+  message: string,
+  options: { status?: number; retryAfterMs?: number; fatal?: boolean } = {},
+): ProviderError {
+  const error = new Error(message) as ProviderError;
+  error.status = options.status;
+  error.retryAfterMs = options.retryAfterMs;
+  error.fatal = options.fatal;
+  return error;
+}
+
+function describeError(err: unknown): string {
+  if (err instanceof Error) return err.message.slice(0, 240);
+  return String(err).slice(0, 240);
+}
+
+function waitForResume(
+  isPaused: () => boolean,
+  onCheck: () => Promise<void> | void,
+): Promise<void> {
+  return new Promise((resolve) => {
+    const tick = async () => {
+      if (!isPaused()) {
+        resolve();
+        return;
+      }
+      await onCheck();
+      setTimeout(tick, 600);
+    };
+    void tick();
+  });
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function logCall(args: {
+  provider: ProviderId;
+  ok: boolean;
+  status: number;
+  message: string;
+}) {
+  try {
+    const { appendLog } = await import("../db");
+    await appendLog({
+      id: `${args.provider}_${Date.now()}_${Math.floor(Math.random() * 1e6)}`,
+      provider: args.provider,
+      ok: args.ok,
+      status: args.status,
+      message: args.message,
+      at: Date.now(),
+    });
+  } catch {
+    // Logging is best-effort.
+  }
+}
+
+export { normalizeGeminiModel };

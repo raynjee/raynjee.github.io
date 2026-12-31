@@ -1,0 +1,29 @@
+{
+  "name": "RaynETS — EPUB Translation Studio",
+  "short_name": "RaynETS",
+  "description": "Private EPUB translation studio. Translate whole novels into English with Google AI Studio (Gemini), Groq, NVIDIA, OpenRouter, or DeepSeek, right in your browser.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#fbf6ef",
+  "theme_color": "#fbf6ef",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
