@@ -49,7 +49,8 @@ import { getActiveEngine, TranslationManager } from "@/lib/translators/types";
 import { fallbackModelLabel } from "@/lib/translators/catalog";
 import { buildTranslatedEpub } from "@/lib/epub";
 import { extractFullBookGlossary } from "@/lib/full-book-glossary";
-import { awaitAutoCharacterScan } from "@/lib/auto-glossary";
+import { awaitAutoCharacterScan, stopAutoCharacterScan } from "@/lib/auto-glossary";
+import { beginForegroundApiWork, endForegroundApiWork } from "@/lib/api-busy";
 import { SCENE_BREAK } from "@/lib/text-import";
 import type {
   Book,
@@ -408,8 +409,11 @@ export default function FullBookTranslator() {
     glossaryStopRef.current = false;
     setGlossaryProgress({ done: 0, total: 0, saved: 0, errors: 0 });
     try {
-      // Let the automatic character scan finish first so the full scan sees
+      beginForegroundApiWork();
+      // The full scan covers the whole book, so stop the background character
+      // scan. Then let the quick opening scan finish so the full scan sees
       // those names and does not save them twice.
+      stopAutoCharacterScan(book.id, { silent: true });
       await awaitAutoCharacterScan(book.id);
       const result = await extractFullBookGlossary({
         bookId: book.id,
@@ -451,6 +455,7 @@ export default function FullBookTranslator() {
         toast.error(error instanceof Error ? error.message : "Glossary extraction failed.");
       }
     } finally {
+      endForegroundApiWork();
       glossaryBusyRef.current = false;
       if (mountedRef.current) {
         setGlossaryBusy(false);
@@ -468,21 +473,7 @@ export default function FullBookTranslator() {
 
   // ── Full-book translation ────────────────────────────────────────────
 
-  const startTranslation = async () => {
-    if (!book || chapters.length === 0 || busy || glossaryBusy) return;
-    if (!keyReady) {
-      toast.error(`Add your ${engine.meta.name} API key in Settings first.`);
-      navigate("/settings");
-      return;
-    }
-    const pending = chapters.filter(
-      (chapter) => !isCompleteTranslation(translations[chapter.id], chapter),
-    );
-    if (pending.length === 0) {
-      toast.message("Every chapter is already translated.");
-      return;
-    }
-
+  const runTranslation = async (book: Book, pending: Chapter[]) => {
     setBusy(true);
     setPaused(false);
     pausedRef.current = false;
@@ -629,6 +620,29 @@ export default function FullBookTranslator() {
         pausedRef.current = false;
         setProgress(null);
       }
+    }
+  };
+
+  const startTranslation = async () => {
+    if (!book || chapters.length === 0 || busy || glossaryBusy) return;
+    if (!keyReady) {
+      toast.error(`Add your ${engine.meta.name} API key in Settings first.`);
+      navigate("/settings");
+      return;
+    }
+    const pending = chapters.filter(
+      (chapter) => !isCompleteTranslation(translations[chapter.id], chapter),
+    );
+    if (pending.length === 0) {
+      toast.message("Every chapter is already translated.");
+      return;
+    }
+    // Hold background scans for the whole run so none starts between chapters.
+    beginForegroundApiWork();
+    try {
+      await runTranslation(book, pending);
+    } finally {
+      endForegroundApiWork();
     }
   };
 
@@ -1415,7 +1429,7 @@ export default function FullBookTranslator() {
                     Let {engine.meta.name} scan the book and save names, places, and special terms
                     with tags before you translate.
                     {settings.autoCharacterScan !== false
-                      ? " A quick scan of the opening chapters adds the main characters as soon as you upload a book."
+                      ? " A quick scan of the opening chapters adds the main characters as soon as you upload a book. A background scan then looks for more characters in the rest of the book."
                       : ""}{" "}
                     Every translation request must follow these terms.
                   </p>

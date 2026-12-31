@@ -27,7 +27,8 @@ import { DeepSeekWaitNotice } from "@/components/DeepSeekWaitNotice";
 import { useLibrary } from "@/hooks/use-library";
 import { useSettings } from "@/hooks/use-settings";
 import { listChapters, listGlossaryEntries, putGlossaryEntry, deleteGlossaryEntry, onDataChanged } from "@/lib/db";
-import { awaitAutoCharacterScan } from "@/lib/auto-glossary";
+import { awaitAutoCharacterScan, stopAutoCharacterScan } from "@/lib/auto-glossary";
+import { beginForegroundApiWork, endForegroundApiWork } from "@/lib/api-busy";
 import type { GlossaryEntry } from "@/lib/types";
 import {
   GLOSSARY_CATEGORIES as CATEGORIES,
@@ -408,6 +409,7 @@ export default function Glossary() {
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
+    beginForegroundApiWork();
     try {
       // 1. Gather every paragraph from every chapter.
       const chaps = await listChapters(bookId);
@@ -427,9 +429,11 @@ export default function Glossary() {
         return;
       }
 
-      // Wait for the automatic character scan so the full scan sees those
-      // names and does not add them twice. Load the saved entries so the
-      // table shows the scanned characters while this scan runs.
+      // The full scan covers the whole book, so the background character
+      // scan is no longer needed for this book. Then wait for the quick
+      // opening scan so the full scan sees those names and does not add them
+      // twice. Load the saved entries so the table shows them while it runs.
+      stopAutoCharacterScan(bookId, { silent: true });
       await awaitAutoCharacterScan(bookId);
       await reloadEntries();
 
@@ -669,6 +673,7 @@ export default function Glossary() {
       toast.error(`Extraction failed: ${msg.slice(0, 200)}`);
     } finally {
       document.removeEventListener('visibilitychange', onVisibility);
+      endForegroundApiWork();
       setExtracting(false);
       setExtractPaused(false);
       setExtractProgress(null);
@@ -835,8 +840,9 @@ export default function Glossary() {
           </p>
           <p className="text-sm text-muted-foreground leading-relaxed">
             Filter the list by tag (Character, Location, Word, Slang, or your own tags) to keep it organized.
-            After you change an entry, retranslate the chapter to apply it. Progress is saved after each chunk,
-            so you can pause, leave the page, and resume later.
+            After you change an entry, retranslate the chapter to apply it. The automatic character scan runs in
+            the background — use the scan bar to pause or stop it. Progress is saved after each chunk, so you can
+            pause, leave the page, and resume later.
           </p>
         </div>
 
@@ -924,9 +930,11 @@ export default function Glossary() {
             </div>
             <p className="text-muted-foreground mt-2 max-w-[52ch] mx-auto text-sm leading-relaxed">
               A quick scan adds the main characters right after you upload a
-              book. Click <strong>Extract</strong> to have the AI scan the
-              entire novel for characters, locations, slang, and difficult
-              words — or add entries by hand. Use tags to organize them.
+              book. A background scan then looks for more characters in the
+              rest of the book. Click <strong>Extract</strong> to have the AI
+              scan the entire novel for characters, locations, slang, and
+              difficult words — or add entries by hand. Use tags to organize
+              them.
             </p>
           </div>
         ) : (

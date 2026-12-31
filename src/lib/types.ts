@@ -166,7 +166,7 @@ export interface StudioSettings {
   geminiRpmLimit: number; // max requests per minute to the active engine (field name kept for older saved settings)
   glossaryChunkSize: number; // chars per chunk for glossary extraction (default 4000, range 1000-16000)
   glossaryChunkDelayMs: number; // ms delay between glossary chunks (default 3000, range 500-30000)
-  autoCharacterScan: boolean; // quick AI character scan after a book is imported (default true)
+  autoCharacterScan: boolean; // quick opening scan after import, then a background scan of the rest (default true)
   pauseOnError: boolean;
   themePref: "light" | "dark" | "system";
   defaultReaderPrefs: ReaderPrefs;

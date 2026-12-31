@@ -36,6 +36,7 @@ import {
 } from "./openai-compat";
 import { isDeepSeekWaitAbort } from "./deepseek-gate";
 import { recordEngineSpeed } from "./speed";
+import { beginForegroundApiWork, endForegroundApiWork } from "../api-busy";
 
 export type { ModelOption } from "./catalog";
 
@@ -194,6 +195,24 @@ interface ProviderError extends Error {
   fatal?: boolean;
 }
 
+interface TranslateChapterArgs {
+  paragraphs: string[];
+  contextHint?: string;
+  onProgress?: (p: ManagedProgress) => void;
+  onPartialRows?: (rows: (string | null)[]) => void;
+  checkPause?: () => Promise<void>;
+  glossary?: GlossaryEntry[];
+  skipCache?: boolean;
+}
+
+interface TranslateChapterRunResult {
+  rows: string[];
+  provider: ProviderId | null;
+  failed: boolean;
+  error?: string;
+  stopped?: boolean;
+}
+
 export class TranslationManager {
   private opts: ManagerOptions;
   private mem = new TranslationMemory();
@@ -283,21 +302,20 @@ export class TranslationManager {
     return this.blockedMessage;
   }
 
-  async translateChapter(args: {
-    paragraphs: string[];
-    contextHint?: string;
-    onProgress?: (p: ManagedProgress) => void;
-    onPartialRows?: (rows: (string | null)[]) => void;
-    checkPause?: () => Promise<void>;
-    glossary?: GlossaryEntry[];
-    skipCache?: boolean;
-  }): Promise<{
-    rows: string[];
-    provider: ProviderId | null;
-    failed: boolean;
-    error?: string;
-    stopped?: boolean;
-  }> {
+  async translateChapter(args: TranslateChapterArgs): Promise<TranslateChapterRunResult> {
+    // Let the background character scan know that a translation is running,
+    // so it waits instead of spending API quota at the same time.
+    beginForegroundApiWork();
+    try {
+      return await this.runTranslateChapter(args);
+    } finally {
+      endForegroundApiWork();
+    }
+  }
+
+  private async runTranslateChapter(
+    args: TranslateChapterArgs,
+  ): Promise<TranslateChapterRunResult> {
     const total = args.paragraphs.length;
     const rows: string[] = Array(total).fill("");
     if (total === 0) {

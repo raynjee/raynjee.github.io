@@ -50,6 +50,7 @@ import {
 import { rpmUsage, setRpmLimit } from "@/lib/translators/rate-limit";
 import { getDeepSeekGateStatus } from "@/lib/translators/deepseek-gate";
 import { buildBackup, restoreBackup, listLogs, appendLog } from "@/lib/db";
+import { stopAllAutoCharacterScans } from "@/lib/auto-glossary";
 import { toast } from "sonner";
 import { useConfirm } from "@/components/ConfirmDialog";
 import { formatRelativeTime } from "@/lib/util";
@@ -1011,7 +1012,7 @@ function PreferencesPanel({
           title="Character scan after upload"
           help={
             settings.autoCharacterScan !== false
-              ? "One quick engine request reads the opening chapters when you add a book and saves the main characters to its glossary."
+              ? "When you add a book, one small request reads the opening chapters. A background scan then reads the rest of the book for more characters, with Pause and Stop controls. It waits while a translation runs and pauses when the tab is hidden. To limit API use, it sends one request per 16,000 characters, stops after 20 parts, and stops early after 3 parts in a row with no new characters."
               : "Off. Books are added without a character scan. You can still run Extract on the glossary page."
           }
         >
@@ -1025,8 +1026,11 @@ function PreferencesPanel({
             <Switch
               id="auto-character-scan"
               checked={settings.autoCharacterScan !== false}
-              onCheckedChange={(checked) => update({ autoCharacterScan: checked })}
-              aria-label="Extract glossary characters automatically after upload"
+              onCheckedChange={(checked) => {
+                update({ autoCharacterScan: checked });
+                if (!checked) stopAllAutoCharacterScans();
+              }}
+              aria-label="Extract glossary characters automatically after upload and in the background"
             />
           </label>
         </PreferenceCard>

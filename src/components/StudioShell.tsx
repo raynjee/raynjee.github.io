@@ -18,6 +18,7 @@ import {
   Coffee,
 } from "lucide-react";
 import { useSettings } from "@/hooks/use-settings";
+import { BackgroundScanBar } from "@/components/BackgroundScanBar";
 import { getActiveEngine } from "@/lib/translators/types";
 import { cn } from "@/lib/utils";
 import { useEffect, useState } from "react";
@@ -215,6 +216,8 @@ export function StudioShell({ children, hideChrome }: StudioShellProps) {
           )}
         </header>
       )}
+
+      <BackgroundScanBar />
 
       <motion.main
         key={location.pathname}

@@ -609,7 +609,7 @@ function ImportPanel({ onUploaded }: { onUploaded: () => Promise<void> }) {
       {settings.autoCharacterScan !== false && (
         <div className="border-t border-border px-4 py-2.5 flex items-center justify-center gap-1.5 text-[11px] text-muted-foreground leading-snug text-center">
           <Sparkles className="w-3.5 h-3.5 text-accent shrink-0" strokeWidth={1.7} />
-          Main characters are added to the glossary after upload.
+          Characters are added after upload, and a background scan looks for more.
         </div>
       )}
     </div>
