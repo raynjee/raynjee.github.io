@@ -1,15 +1,20 @@
-// ReadAloud — browser-native text-to-speech player.
+// ReadAloud — text-to-speech player.
 //
-// Uses the Web SpeechSynthesis API to render audio on the user's device
-// (the browser/OS does the speaking; nothing is recorded or cached).
-// Only a tiny preference blob (chosen voice name, rate, auto-advance
-// toggle) is kept in localStorage — 100 bytes tops.
+// Two voice engines:
+//   • Browser voices — the Web SpeechSynthesis API speaks on the device.
+//   • Kokoro voices — an American English neural TTS model runs locally in
+//     a Web Worker (kokoro-js). The first use downloads the model once and
+//     the browser caches it; audio is generated on the device.
+// A tiny preference blob (engine, voices, rate, auto-advance) is kept in
+// localStorage.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { createPortal } from "react-dom";
 import {
   ChevronDown,
+  Download,
+  Loader2,
   Pause,
   Play,
   RefreshCw,
@@ -22,18 +27,30 @@ import {
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { Slider } from "@/components/ui/slider";
+import {
+  KOKORO_FEMALE_VOICES,
+  KOKORO_MALE_VOICES,
+  getKokoroVoice,
+  kokoroEngine,
+  type KokoroVoice,
+  type KokoroVoiceId,
+} from "@/lib/kokoro-tts";
 
 const PREFS_KEY = "raynets.readAloud.prefs";
 
 type ReadPrefs = {
+  engine: "browser" | "kokoro";
   voiceName: string | null;
+  kokoroVoice: KokoroVoiceId;
   rate: number;
   pitch: number;
   autoAdvance: boolean;
 };
 
 const DEFAULT_PREFS: ReadPrefs = {
+  engine: "browser",
   voiceName: null,
+  kokoroVoice: "af_heart",
   rate: 1,
   pitch: 1,
   autoAdvance: true,
@@ -43,10 +60,23 @@ function loadPrefs(): ReadPrefs {
   try {
     const raw = localStorage.getItem(PREFS_KEY);
     if (!raw) return DEFAULT_PREFS;
-    return { ...DEFAULT_PREFS, ...JSON.parse(raw) };
+    const saved = JSON.parse(raw) as Partial<ReadPrefs>;
+    const engine = saved.engine === "kokoro" ? "kokoro" : "browser";
+    const kokoroVoice =
+      typeof saved.kokoroVoice === "string" && getKokoroVoice(saved.kokoroVoice)
+        ? (saved.kokoroVoice as KokoroVoiceId)
+        : DEFAULT_PREFS.kokoroVoice;
+    return { ...DEFAULT_PREFS, ...saved, engine, kokoroVoice };
   } catch {
     return DEFAULT_PREFS;
   }
+}
+
+function formatMb(bytes: number): string {
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 100) return `${Math.round(mb)} MB`;
+  if (mb >= 10) return `${mb.toFixed(0)} MB`;
+  return `${mb.toFixed(1)} MB`;
 }
 function savePrefs(p: ReadPrefs) {
   try {
@@ -210,6 +240,46 @@ export function ReadAloud({
   const [voiceDropdownOpen, setVoiceDropdownOpen] = useState(false);
   const [voiceSearch, setVoiceSearch] = useState("");
 
+  // ── Kokoro playback state ─────────────────────────────────────────────
+  const kokoroState = useSyncExternalStore(kokoroEngine.subscribe, kokoroEngine.getState);
+  const [kokoroPreparing, setKokoroPreparing] = useState(false);
+  const pausedRef = useRef(false);
+  const kokoroJobRef = useRef(0);
+  const currentKokoroJobRef = useRef<number | null>(null);
+  const kokoroSpeedRef = useRef(1);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioUrlRef = useRef<string | null>(null);
+  const audioStopRef = useRef<(() => void) | null>(null);
+  const speakImplRef = useRef<(idx: number) => void>(() => {});
+
+  const stopKokoroAudio = useCallback(() => {
+    const audio = audioRef.current;
+    audioRef.current = null;
+    if (audio) {
+      audio.onended = null;
+      audio.onerror = null;
+      try { audio.pause(); } catch { /* noop */ }
+      try { audio.removeAttribute("src"); audio.load(); } catch { /* noop */ }
+    }
+    const url = audioUrlRef.current;
+    audioUrlRef.current = null;
+    if (url) {
+      try { URL.revokeObjectURL(url); } catch { /* noop */ }
+    }
+    const stop = audioStopRef.current;
+    audioStopRef.current = null;
+    stop?.();
+  }, []);
+
+  const cancelKokoro = useCallback(() => {
+    kokoroJobRef.current += 1;
+    const job = currentKokoroJobRef.current;
+    currentKokoroJobRef.current = null;
+    if (job != null) kokoroEngine.cancel(job);
+    stopKokoroAudio();
+    setKokoroPreparing(false);
+  }, [stopKokoroAudio]);
+
   const advanceRequestedRef = useRef(false);
   const isMountedRef = useRef(true);
   useEffect(() => {
@@ -217,8 +287,13 @@ export function ReadAloud({
     return () => {
       isMountedRef.current = false;
       try { window.speechSynthesis.cancel(); } catch { /* noop */ }
+      kokoroJobRef.current += 1;
+      const job = currentKokoroJobRef.current;
+      currentKokoroJobRef.current = null;
+      if (job != null) kokoroEngine.cancel(job);
+      stopKokoroAudio();
     };
-  }, []);
+  }, [stopKokoroAudio]);
 
   const readable = useMemo(
     () => paragraphs.filter((p) => typeof p === "string" && p.trim().length > 0),
@@ -301,14 +376,206 @@ export function ReadAloud({
     }
   }
 
-  const speakImplRef = useRef<(idx: number) => void>(() => {});
+  // ── Kokoro playback ───────────────────────────────────────────────────
+  const playWavChunk = useCallback(
+    (wav: ArrayBuffer, jobId: number, jobSpeed: number) =>
+      new Promise<void>((resolve) => {
+        if (kokoroJobRef.current !== jobId || !isMountedRef.current) {
+          resolve();
+          return;
+        }
+        const blob = new Blob([wav], { type: "audio/wav" });
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        audio.preload = "auto";
+        // Speech was generated at jobSpeed. Apply later speed changes live.
+        const ratio = ctxRef.current.prefs.rate / Math.max(0.1, jobSpeed);
+        audio.playbackRate = Math.min(4, Math.max(0.25, ratio));
+        audioRef.current = audio;
+        audioUrlRef.current = url;
+        let finished = false;
+        const finish = () => {
+          if (finished) return;
+          finished = true;
+          if (audioStopRef.current === finish) audioStopRef.current = null;
+          if (audioRef.current === audio) audioRef.current = null;
+          if (audioUrlRef.current === url) {
+            audioUrlRef.current = null;
+            try { URL.revokeObjectURL(url); } catch { /* noop */ }
+          }
+          audio.onended = null;
+          audio.onerror = null;
+          resolve();
+        };
+        audioStopRef.current = finish;
+        audio.onended = finish;
+        audio.onerror = () => finish();
+        if (!pausedRef.current) {
+          void audio.play().catch((err: unknown) => {
+            if (kokoroJobRef.current !== jobId || !isMountedRef.current || audioRef.current !== audio) return;
+            const name = err instanceof DOMException ? err.name : "";
+            if (name === "NotAllowedError") {
+              // The browser needs a fresh click before it plays sound.
+              pausedRef.current = true;
+              setPaused(true);
+              toast("Tap Play to start the Kokoro voice.");
+            } else {
+              finish();
+            }
+          });
+        }
+      }),
+    [],
+  );
+
+  const speakKokoro = useCallback(
+    (idx: number) => {
+      const ctx = ctxRef.current;
+      const text = ctx.readable[idx];
+      if (!text) return;
+
+      const jobId = ++kokoroJobRef.current;
+      const previousJob = currentKokoroJobRef.current;
+      currentKokoroJobRef.current = null;
+      if (previousJob != null) kokoroEngine.cancel(previousJob);
+      stopKokoroAudio();
+      try { window.speechSynthesis.cancel(); } catch { /* noop */ }
+      pausedRef.current = false;
+      setPaused(false);
+      setKokoroPreparing(true);
+      setCurrentIdx(idx);
+      onParagraphChangeRef.current?.(idx);
+
+      const voice = ctx.prefs.kokoroVoice;
+      const speed = ctx.prefs.rate;
+      kokoroSpeedRef.current = speed;
+
+      const queue: ArrayBuffer[] = [];
+      const jobState: { done: boolean; error: string | null; cancelled: boolean } = {
+        done: false,
+        error: null,
+        cancelled: false,
+      };
+      let wake: (() => void) | null = null;
+      let stallTimer: ReturnType<typeof setTimeout> | null = null;
+      const stopTimer = () => {
+        if (stallTimer != null) {
+          clearTimeout(stallTimer);
+          stallTimer = null;
+        }
+      };
+      const notify = () => {
+        stopTimer();
+        const w = wake;
+        wake = null;
+        w?.();
+      };
+      const armTimer = () => {
+        stopTimer();
+        stallTimer = setTimeout(() => {
+          stallTimer = null;
+          if (jobState.done) return;
+          jobState.error = "The voice took too long to respond.";
+          jobState.done = true;
+          notify();
+        }, 120000);
+      };
+
+      const fail = (err: unknown) => {
+        stopTimer();
+        if (kokoroJobRef.current !== jobId || !isMountedRef.current) return;
+        // Stop this Kokoro job so it does not keep running behind the fallback.
+        kokoroJobRef.current += 1;
+        const job = currentKokoroJobRef.current;
+        currentKokoroJobRef.current = null;
+        if (job != null) kokoroEngine.cancel(job);
+        stopKokoroAudio();
+        setKokoroPreparing(false);
+        const message = err instanceof Error ? err.message : String(err ?? "Unknown error");
+        ctxRef.current.prefs = { ...ctxRef.current.prefs, engine: "browser" };
+        persist({ engine: "browser" });
+        pausedRef.current = false;
+        setPaused(false);
+        if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+          toast.error(`The Kokoro voice could not run (${message}). This browser has no fallback voice.`);
+          setPlaying(false);
+          return;
+        }
+        toast.error(`The Kokoro voice could not run (${message}). Using a browser voice instead.`);
+        speakImplRef.current(idx);
+      };
+
+      void (async () => {
+        try {
+          await kokoroEngine.load();
+          if (kokoroJobRef.current !== jobId || !isMountedRef.current) return;
+          const handle = kokoroEngine.generate(text, voice, speed, {
+            onChunk: (wav) => {
+              if (kokoroJobRef.current !== jobId) return;
+              stopTimer();
+              queue.push(wav);
+              notify();
+            },
+            onDone: () => {
+              jobState.done = true;
+              notify();
+            },
+            onError: (message) => {
+              jobState.error = message;
+              jobState.done = true;
+              notify();
+            },
+            onCancel: () => {
+              jobState.cancelled = true;
+              jobState.done = true;
+              notify();
+              if (kokoroJobRef.current !== jobId || !isMountedRef.current) return;
+              // Another player took over the shared Kokoro engine; stop this one.
+              kokoroJobRef.current += 1;
+              currentKokoroJobRef.current = null;
+              stopKokoroAudio();
+              setKokoroPreparing(false);
+              pausedRef.current = false;
+              setPaused(false);
+              setPlaying(false);
+            },
+          });
+          currentKokoroJobRef.current = handle.id;
+
+          while (kokoroJobRef.current === jobId && isMountedRef.current) {
+            if (queue.length === 0) {
+              if (jobState.done) break;
+              armTimer();
+              await new Promise<void>((resolve) => { wake = resolve; });
+              continue;
+            }
+            const wav = queue.shift()!;
+            setKokoroPreparing(false);
+            await playWavChunk(wav, jobId, speed);
+          }
+          stopTimer();
+          if (kokoroJobRef.current !== jobId || !isMountedRef.current) return;
+          if (currentKokoroJobRef.current === handle.id) currentKokoroJobRef.current = null;
+          if (jobState.cancelled) return;
+          if (jobState.error) {
+            fail(new Error(jobState.error));
+            return;
+          }
+          speakImplRef.current(idx + 1);
+        } catch (err) {
+          stopTimer();
+          fail(err);
+        }
+      })();
+    },
+    [stopKokoroAudio, playWavChunk, persist],
+  );
+
   speakImplRef.current = (idx: number) => {
-    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
-    const synth = window.speechSynthesis;
-    if (!synth) return;
     const ctx = ctxRef.current;
     if (idx >= ctx.readable.length) {
       setPlaying(false);
+      pausedRef.current = false;
       setPaused(false);
       setCurrentIdx(ctx.readable.length);
       if (ctx.prefs.autoAdvance && ctx.hasNext && isMountedRef.current) {
@@ -320,6 +587,13 @@ export function ReadAloud({
       }
       return;
     }
+    if (ctx.prefs.engine === "kokoro") {
+      speakKokoro(idx);
+      return;
+    }
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    const synth = window.speechSynthesis;
+    if (!synth) return;
 
     // ── Aggressive voice warm-up (critical for mobile Edge) ──────
     const freshVoices = synth.getVoices?.() ?? [];
@@ -365,26 +639,31 @@ export function ReadAloud({
     const wasAdvance = advanceRequestedRef.current;
     advanceRequestedRef.current = false;
     setCurrentIdx(0);
+    cancelKokoro();
 
     if (wasAdvance) {
       try { window.speechSynthesis.cancel(); } catch { /* noop */ }
+      pausedRef.current = false;
       setPlaying(true);
       setPaused(false);
       queueMicrotask(() => speakImplRef.current(0));
     } else if (playing) {
       try { window.speechSynthesis.cancel(); } catch { /* noop */ }
       setPlaying(false);
+      pausedRef.current = false;
       setPaused(false);
     }
-  }, [documentId, readable]);
+  }, [documentId, readable, cancelKokoro]);
 
   const jumpTo = useCallback((idx: number) => {
     try { window.speechSynthesis.cancel(); } catch { /* noop */ }
+    cancelKokoro();
+    pausedRef.current = false;
     setCurrentIdx(idx);
     setPlaying(true);
     setPaused(false);
     speakImplRef.current(idx);
-  }, []);
+  }, [cancelKokoro]);
 
   const isActive = useCallback(() => open || playing, [open, playing]);
 
@@ -399,15 +678,36 @@ export function ReadAloud({
   // ── UI actions ─────────────────────────────────────────────────────────
   const beginAt = useCallback((idx: number) => {
     try { window.speechSynthesis.cancel(); } catch { /* noop */ }
+    cancelKokoro();
+    pausedRef.current = false;
     setOpen(true);
     setCurrentIdx(idx);
     setPlaying(true);
     setPaused(false);
     speakImplRef.current(idx);
-  }, []);
+  }, [cancelKokoro]);
 
   const onTogglePlay = useCallback(() => {
     if (playing) {
+      if (ctxRef.current.prefs.engine === "kokoro") {
+        if (paused) {
+          pausedRef.current = false;
+          setPaused(false);
+          const audio = audioRef.current;
+          if (audio) {
+            void audio.play().catch(() => {
+              if (!isMountedRef.current) return;
+              pausedRef.current = true;
+              setPaused(true);
+            });
+          }
+        } else {
+          pausedRef.current = true;
+          setPaused(true);
+          try { audioRef.current?.pause(); } catch { /* noop */ }
+        }
+        return;
+      }
       // Native SpeechSynthesis pause/resume
       const win = typeof window !== "undefined" ? window.speechSynthesis : null;
       if (!win) return;
@@ -422,28 +722,34 @@ export function ReadAloud({
 
   const onStop = useCallback(() => {
     try { window.speechSynthesis.cancel(); } catch { /* noop */ }
+    cancelKokoro();
+    pausedRef.current = false;
     setPlaying(false);
     setPaused(false);
     setCurrentIdx(0);
-  }, []);
+  }, [cancelKokoro]);
 
   const onClose = useCallback(() => {
     try { window.speechSynthesis.cancel(); } catch { /* noop */ }
+    cancelKokoro();
+    pausedRef.current = false;
     setPlaying(false);
     setPaused(false);
     setCurrentIdx(0);
     setOpen(false);
-  }, []);
+  }, [cancelKokoro]);
 
   // Format voice name for display — strip vendor prefixes
+  const selectedKokoro = prefs.engine === "kokoro" ? getKokoroVoice(prefs.kokoroVoice) : null;
   const voiceDisplay = useMemo(() => {
+    if (selectedKokoro) return `Kokoro · ${selectedKokoro.name}`;
     if (!selectedVoice) return "Default voice";
     return selectedVoice.name
       .replace(/^Microsoft\s+/i, "")
       .replace(/^Google\s+/i, "")
       .replace(/\s*\(Natural\)\s*/i, "")
       .slice(0, 36);
-  }, [selectedVoice]);
+  }, [selectedKokoro, selectedVoice]);
 
   // All voices grouped for the dropdown
   const voiceOptions = useMemo(() => {
@@ -551,13 +857,17 @@ export function ReadAloud({
                       "border-border hover:border-foreground/40",
                       voiceDropdownOpen && "border-foreground/40",
                     )}
-                    title={selectedVoice?.name ?? "Default"}
+                    title={
+                      selectedKokoro
+                        ? `Kokoro voice: ${selectedKokoro.name} (American ${selectedKokoro.gender})`
+                        : selectedVoice?.name ?? "Default"
+                    }
                   >
                     <span className="truncate text-left">
                       <span className="text-[9px] uppercase tracking-[0.15em] text-muted-foreground mr-1.5">
                         Voice
                       </span>
-                      {isNaturalVoice(selectedVoice?.name ?? "") && (
+                      {!selectedKokoro && isNaturalVoice(selectedVoice?.name ?? "") && (
                         <span className="text-[9px] text-emerald-400/60 mr-0.5">✦</span>
                       )}
                       {voiceDisplay}
@@ -585,9 +895,19 @@ export function ReadAloud({
                     onValueChange={([v]) => {
                       if (!v) return;
                       persist({ rate: v });
+                      ctxRef.current.prefs = { ...ctxRef.current.prefs, rate: v };
                       if (playing) {
-                        try { window.speechSynthesis.cancel(); } catch { /* noop */ }
-                        speakImplRef.current(currentIdx);
+                        if (ctxRef.current.prefs.engine === "kokoro") {
+                          // Apply the new speed to the audio already playing.
+                          const audio = audioRef.current;
+                          if (audio) {
+                            const ratio = v / Math.max(0.1, kokoroSpeedRef.current);
+                            audio.playbackRate = Math.min(4, Math.max(0.25, ratio));
+                          }
+                        } else {
+                          try { window.speechSynthesis.cancel(); } catch { /* noop */ }
+                          speakImplRef.current(currentIdx);
+                        }
                       }
                     }}
                     className="w-16"
@@ -615,6 +935,41 @@ export function ReadAloud({
                   Next
                 </button>
               </div>
+
+              {/* ── Kokoro download / preparation status ────────── */}
+              {prefs.engine === "kokoro" && (kokoroState.status === "loading" || kokoroPreparing) && (
+                <div className="border-t border-border px-3 py-2">
+                  {kokoroState.status === "loading" ? (
+                    <>
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                        <span className="inline-flex items-center gap-1.5 min-w-0">
+                          <Download className="w-3 h-3 shrink-0" strokeWidth={1.6} />
+                          <span className="truncate">Downloading Kokoro voice…</span>
+                        </span>
+                        <span className="tabular-nums shrink-0 font-medium text-foreground/80">
+                          {kokoroState.progress ? `${kokoroState.progress.percent}%` : "…"}
+                        </span>
+                      </div>
+                      <div className="mt-1.5 h-1.5 rounded-full bg-border/60 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-foreground transition-[width] duration-200"
+                          style={{ width: `${kokoroState.progress?.percent ?? 0}%` }}
+                        />
+                      </div>
+                      <div className="mt-1 text-[10px] text-muted-foreground/80">
+                        {kokoroState.progress
+                          ? `${formatMb(kokoroState.progress.loaded)} of ${formatMb(kokoroState.progress.total)} · saved in this browser`
+                          : "One-time download, saved in this browser."}
+                      </div>
+                    </>
+                  ) : (
+                    <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                      <Loader2 className="w-3 h-3 animate-spin shrink-0" strokeWidth={1.6} />
+                      Preparing audio…
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* ── Reading mode label ──────────────────────────── */}
               <div className="border-t border-border px-3 py-1.5">
@@ -647,30 +1002,111 @@ export function ReadAloud({
             <div className="flex-1 overflow-y-auto overscroll-contain px-2 pb-4 min-h-0">
               {(() => {
                 const q = voiceSearch.trim().toLowerCase();
+                const matchKokoro = (v: KokoroVoice) =>
+                  !q ||
+                  v.name.toLowerCase().includes(q) ||
+                  v.id.toLowerCase().includes(q) ||
+                  `kokoro american ${v.gender}`.toLowerCase().includes(q);
+                const kokoroGroups = [
+                  { key: "kf", label: "Kokoro · American Female", items: KOKORO_FEMALE_VOICES.filter(matchKokoro) },
+                  { key: "km", label: "Kokoro · American Male", items: KOKORO_MALE_VOICES.filter(matchKokoro) },
+                ];
+                const kokoroCount = kokoroGroups.reduce((n, g) => n + g.items.length, 0);
                 const filtered = q ? voiceOptions.filter(({ v }) => v.name.toLowerCase().includes(q) || v.lang.toLowerCase().includes(q)) : voiceOptions;
                 const groups: Record<string, typeof filtered> = {};
                 for (const item of filtered) { (groups[item.kind] ??= []).push(item); }
                 const groupOrder = ["Natural", "Standard"];
-                return groupOrder.map((kind) => {
-                  const items = groups[kind];
-                  if (!items || items.length === 0) return null;
-                  return (
-                    <div key={kind} className="mb-2">
-                      <div className="px-3 py-1.5 text-[10px] uppercase tracking-[0.14em] text-muted-foreground/60 font-medium">{kind}</div>
-                      {items.map(({ v, kind: k }) => (
-                        <button key={v.name} type="button" onClick={() => { persist({ voiceName: v.name }); setVoiceDropdownOpen(false); setVoiceSearch(""); if (playing) { try { window.speechSynthesis.cancel(); } catch { /* noop */ } speakImplRef.current(currentIdx); } }} className={cn("w-full text-left px-3 py-2.5 text-sm rounded-lg transition-colors", "hover:bg-muted active:bg-muted/80", selectedVoice?.name === v.name && "bg-foreground/10 font-medium ring-1 ring-foreground/20")}>
-                          <div className="flex items-center gap-2.5">
-                            {k === "Natural" && <span className="text-emerald-400/60 text-xs">✦</span>}
-                            <span className="flex-1 truncate">{v.name.replace(/^Microsoft\s+/i, "").replace(/^Google\s+/i, "")}</span>
-                            <span className="text-xs text-muted-foreground shrink-0">{v.lang}</span>
-                          </div>
-                        </button>
-                      ))}
-                    </div>
-                  );
-                });
+                const selectKokoro = (voice: KokoroVoiceId) => {
+                  ctxRef.current.prefs = { ...ctxRef.current.prefs, engine: "kokoro", kokoroVoice: voice };
+                  persist({ engine: "kokoro", kokoroVoice: voice });
+                  setVoiceDropdownOpen(false);
+                  setVoiceSearch("");
+                  if (playing) {
+                    try { window.speechSynthesis.cancel(); } catch { /* noop */ }
+                    cancelKokoro();
+                    pausedRef.current = false;
+                    setPaused(false);
+                    speakImplRef.current(currentIdx);
+                  }
+                };
+                const selectBrowser = (name: string) => {
+                  ctxRef.current.prefs = { ...ctxRef.current.prefs, engine: "browser", voiceName: name };
+                  persist({ engine: "browser", voiceName: name });
+                  setVoiceDropdownOpen(false);
+                  setVoiceSearch("");
+                  if (playing) {
+                    try { window.speechSynthesis.cancel(); } catch { /* noop */ }
+                    cancelKokoro();
+                    pausedRef.current = false;
+                    setPaused(false);
+                    speakImplRef.current(currentIdx);
+                  }
+                };
+                return (
+                  <>
+                    {kokoroCount > 0 && (
+                      <div className="mx-1 mb-2 mt-1 rounded-lg border border-border bg-muted/40 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+                        Kokoro voices run in this browser. The first use downloads the English voice model once: about 110 MB on CPU-only devices, or about 330 MB with a graphics card. The browser caches it after that.
+                      </div>
+                    )}
+                    {kokoroGroups.map((group) => {
+                      if (group.items.length === 0) return null;
+                      return (
+                        <div key={group.key} className="mb-2">
+                          <div className="px-3 py-1.5 text-[10px] uppercase tracking-[0.14em] text-muted-foreground/60 font-medium">{group.label}</div>
+                          {group.items.map((v) => (
+                            <button
+                              key={v.id}
+                              type="button"
+                              onClick={() => selectKokoro(v.id)}
+                              className={cn(
+                                "w-full text-left px-3 py-2.5 text-sm rounded-lg transition-colors",
+                                "hover:bg-muted active:bg-muted/80",
+                                prefs.engine === "kokoro" && prefs.kokoroVoice === v.id && "bg-foreground/10 font-medium ring-1 ring-foreground/20",
+                              )}
+                            >
+                              <div className="flex items-center gap-2.5">
+                                <span className="flex-1 truncate">{v.name}</span>
+                                <span className="text-[10px] tabular-nums text-muted-foreground shrink-0" title={`Kokoro voice quality grade: ${v.grade}`}>{v.grade}</span>
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      );
+                    })}
+                    {groupOrder.map((kind) => {
+                      const items = groups[kind];
+                      if (!items || items.length === 0) return null;
+                      return (
+                        <div key={kind} className="mb-2">
+                          <div className="px-3 py-1.5 text-[10px] uppercase tracking-[0.14em] text-muted-foreground/60 font-medium">Browser · {kind}</div>
+                          {items.map(({ v, kind: k }) => (
+                            <button
+                              key={v.name}
+                              type="button"
+                              onClick={() => selectBrowser(v.name)}
+                              className={cn(
+                                "w-full text-left px-3 py-2.5 text-sm rounded-lg transition-colors",
+                                "hover:bg-muted active:bg-muted/80",
+                                prefs.engine === "browser" && selectedVoice?.name === v.name && "bg-foreground/10 font-medium ring-1 ring-foreground/20",
+                              )}
+                            >
+                              <div className="flex items-center gap-2.5">
+                                {k === "Natural" && <span className="text-emerald-400/60 text-xs">✦</span>}
+                                <span className="flex-1 truncate">{v.name.replace(/^Microsoft\s+/i, "").replace(/^Google\s+/i, "")}</span>
+                                <span className="text-xs text-muted-foreground shrink-0">{v.lang}</span>
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      );
+                    })}
+                    {filtered.length === 0 && kokoroCount === 0 && (
+                      <div className="px-3 py-8 text-sm text-muted-foreground text-center">No matching voices</div>
+                    )}
+                  </>
+                );
               })()}
-              {voiceOptions.length === 0 && (<div className="px-3 py-8 text-sm text-muted-foreground text-center">No English voices found</div>)}
             </div>
           </div>
         </div>,

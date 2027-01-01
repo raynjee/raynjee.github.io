@@ -132,6 +132,10 @@ export default defineConfig({
       'react-router',
     ],
   },
+  // Kokoro TTS runs inside a module worker that imports the TTS engine.
+  worker: {
+    format: "es",
+  },
   // Performance hints
   server: {
     // Keep HMR on, but disable full-screen error overlay
