@@ -11,6 +11,7 @@ import {
   ArrowUp,
   BookOpen,
   BookOpenCheck,
+  Copy,
   Languages,
   Library as LibraryIcon,
   Loader2,
@@ -57,6 +58,27 @@ import { countWords, formatRelativeTime, getBookmark, uid } from "@/lib/util";
 import { splitIntoChapters } from "@/lib/text-import";
 
 type SortBy = "recent" | "title" | "progress";
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(area);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+}
 
 // Both built-in books (sample volume + long CJK test EPUB) share one lock so
 // rapid clicks cannot start two imports at once, and one toast path each.
@@ -908,6 +930,13 @@ export function BookEditor({ bookId }: { bookId: string }) {
   rating !== (book?.rating ?? "") ||
     cover !== (book?.coverDataUrl ?? null);
 
+  const copyCoverUrl = async () => {
+    if (!cover) return;
+    const ok = await copyText(cover);
+    if (ok) toast.success("Cover image URL copied.");
+    else toast.error("Could not copy the cover image URL.");
+  };
+
   const translateField = async (
     text: string,
     kind: string,
@@ -1359,13 +1388,24 @@ export function BookEditor({ bookId }: { bookId: string }) {
                 />
               </label>
               {cover && (
-                <button
-                  type="button"
-                  onClick={() => setCover(null)}
-                  className="mt-3 w-full text-[10px] uppercase tracking-[0.18em] text-muted-foreground hover:text-destructive transition-colors"
-                >
-                  Remove cover
-                </button>
+                <div className="mt-3 grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void copyCoverUrl()}
+                    className="h-11 inline-flex items-center justify-center gap-1.5 border border-border text-foreground hover:border-foreground/40 transition-colors cursor-pointer text-[10px] uppercase tracking-[0.15em]"
+                  >
+                    <Copy className="w-3 h-3" strokeWidth={1.4} />
+                    Copy URL
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCover(null)}
+                    className="h-11 inline-flex items-center justify-center gap-1.5 border border-border text-muted-foreground hover:border-destructive/50 hover:text-destructive transition-colors cursor-pointer text-[10px] uppercase tracking-[0.15em]"
+                  >
+                    <Trash2 className="w-3 h-3" strokeWidth={1.4} />
+                    Remove
+                  </button>
+                </div>
               )}
             </div>
           </section>
