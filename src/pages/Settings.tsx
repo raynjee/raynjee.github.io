@@ -48,7 +48,7 @@ import {
   recommendedRpmFor,
 } from "@/lib/translators/catalog";
 import { rpmUsage, setRpmLimit } from "@/lib/translators/rate-limit";
-import { getDeepSeekGateStatus } from "@/lib/translators/deepseek-gate";
+import { useDeepSeekGateStatus } from "@/hooks/use-deepseek-gate-status";
 import { buildBackup, restoreBackup, listLogs, appendLog } from "@/lib/db";
 import { stopAllAutoCharacterScans } from "@/lib/auto-glossary";
 import { toast } from "sonner";
@@ -100,7 +100,7 @@ export default function SettingsPage() {
         <p className="mt-10 flex items-center gap-2 text-xs text-muted-foreground">
           <ShieldCheck className="w-4 h-4 text-accent" strokeWidth={1.6} />
           {!engine.meta.requiresKey
-            ? "DeepSeek runs through the small helper on your computer. Start the setup launcher and keep its window open."
+            ? "DeepSeek runs through the small helper on your computer. Run the setup once; the helper runs in the background."
             : engine.ready
               ? `Your ${engine.meta.name} key is saved and encrypted in this browser.`
               : `No ${engine.meta.name} key yet. Add one above to start translating.`}
@@ -420,7 +420,7 @@ function EnginePanel({
                 <p className="mt-1.5 text-sm text-muted-foreground leading-relaxed max-w-[72ch]">
                   Download the setup file for your computer and run it. It installs the helper,
                   opens a browser so you can sign in to chat.deepseek.com once, then starts the
-                  local server. Keep its window open while you translate. No API key is needed.
+                  local server in the background. No API key is needed.
                 </p>
               </div>
             </div>
@@ -446,7 +446,7 @@ function EnginePanel({
               Windows: double-click the downloaded file. Linux: run{" "}
               <code className="font-mono text-foreground">bash raynets-deepseek-linux.sh</code> in
               a terminal. Re-run the file to start the helper again or update it; your DeepSeek
-              sign-in is kept. Local API:{" "}
+              sign-in is kept and a running helper is restarted for you. Local API:{" "}
               <code className="font-mono text-foreground">http://127.0.0.1:8000/v1</code>.
             </p>
             <DeepSeekHelperStatusPanel />
@@ -865,12 +865,7 @@ function RpmControl({
 // DeepSeek has a fixed 30-per-minute limit in its helper. This card shows its
 // own usage and wait state instead of the adjustable RPM slider.
 function DeepSeekRateCard() {
-  const [gate, setGate] = useState(() => getDeepSeekGateStatus());
-
-  useEffect(() => {
-    const id = setInterval(() => setGate(getDeepSeekGateStatus()), 500);
-    return () => clearInterval(id);
-  }, []);
+  const gate = useDeepSeekGateStatus();
 
   const pct = Math.min(100, (gate.used / gate.limit) * 100);
   const near = pct >= 75;

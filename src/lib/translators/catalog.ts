@@ -251,7 +251,7 @@ export const PROVIDER_META: Record<ProviderId, ProviderMeta> = {
     name: "DeepSeek",
     shortName: "DeepSeek",
     description:
-      "DeepSeek Chat through your free chat.deepseek.com account. A small helper runs on your computer, so no API key is needed. Download the one-click setup, keep its window open, then translate. The helper allows 30 requests a minute and handles one request at a time, so long books run slowly.",
+      "DeepSeek Chat through your free chat.deepseek.com account. A small helper runs on your computer, so no API key is needed. Download the one-click setup; the helper runs in the background, then translate. The helper allows 30 requests a minute and handles one request at a time, so long books run slowly.",
     keyUrl: "https://github.com/sums001/Deepseek-API",
     keyUrlLabel: "Deepseek-API on GitHub",
     placeholder: "",

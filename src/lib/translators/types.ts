@@ -47,6 +47,8 @@ export interface RawRequest {
   maxOutputTokens?: number;
   /** Cancels a DeepSeek request that is still waiting for its turn. */
   signal?: AbortSignal;
+  /** Wait for a closed DeepSeek helper instead of failing at once. */
+  waitForHelper?: boolean;
 }
 
 export interface TranslateRequest {

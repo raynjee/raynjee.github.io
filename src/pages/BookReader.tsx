@@ -681,7 +681,7 @@ export default function BookReader() {
           ? result.error ??
             (getProviderMeta(settings.activeProvider).requiresKey
               ? `${getProviderMeta(settings.activeProvider).name} could not finish this chapter. Check your API key in Settings.`
-              : `${getProviderMeta(settings.activeProvider).name} could not finish this chapter. Check that the DeepSeek launcher is running.`)
+              : `${getProviderMeta(settings.activeProvider).name} could not finish this chapter. Check that the DeepSeek helper is running.`)
           : undefined,
       };
       await saveTranslation(tr);
@@ -722,7 +722,7 @@ export default function BookReader() {
             ? `Translation incomplete: ${result.error.slice(0, 180)}`
             : getProviderMeta(settings.activeProvider).requiresKey
               ? "Some paragraphs could not be translated. Check your API key in Settings."
-              : "Some paragraphs could not be translated. Check that the DeepSeek launcher is running.",
+              : "Some paragraphs could not be translated. Check that the DeepSeek helper is running.",
         });
       }
     } catch (err) {

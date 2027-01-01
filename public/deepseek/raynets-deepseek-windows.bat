@@ -62,6 +62,12 @@ function Find-Python {
 }
 
 try {
+    Say "Stopping any running RaynETS helper"
+    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and $_.CommandLine -like "*raynets_launcher.py*" -and ($_.Name -ieq "python.exe" -or $_.Name -ieq "pythonw.exe") } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Start-Sleep -Milliseconds 400
+
     Say "Checking Python 3.9 or newer"
     $Python = Find-Python
     if (-not $Python) {
@@ -150,6 +156,8 @@ from __future__ import annotations
 import json
 import os
 import socket
+import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -184,11 +192,24 @@ class StatusMiddleware:
                     if version_file.is_file()
                     else ""
                 )
+                session_file = ROOT / "session" / "session.json"
+                signed_in = session_file.is_file()
+                session_fresh = False
+                if signed_in:
+                    try:
+                        session_data = json.loads(
+                            session_file.read_text(encoding="utf-8")
+                        )
+                        captured_at = float(session_data.get("captured_at", 0))
+                        session_fresh = (time.time() - captured_at) < 6 * 60 * 60
+                    except Exception:
+                        session_fresh = False
                 body = json.dumps(
                     {
                         "app": "raynets-deepseek-helper",
                         "version": version,
-                        "signed_in": (ROOT / "session" / "session.json").is_file(),
+                        "signed_in": signed_in,
+                        "session_fresh": session_fresh,
                     }
                 ).encode("utf-8")
                 await send(
@@ -214,12 +235,30 @@ def port_in_use(host: str, port: int) -> bool:
         return False
 
 
+def ensure_log_streams() -> None:
+    """Give pythonw (no console window) a log file for prints and server logs."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    log_path = ROOT / "raynets-helper.log"
+    try:
+        if log_path.is_file() and log_path.stat().st_size > 1_000_000:
+            log_path.unlink()
+        stream = open(log_path, "a", encoding="utf-8", buffering=1)
+    except OSError:
+        return
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
+
+
 def main() -> int:
+    ensure_log_streams()
     if port_in_use(HOST, PORT):
         print(
             f"Port {PORT} is already in use. If the RaynETS DeepSeek helper is already "
-            "running, close its window before starting it again. Otherwise close the "
-            "other program and start the helper again."
+            "running, stop it first. Otherwise close the other program and start the "
+            "helper again."
         )
         return 1
     try:
@@ -237,6 +276,7 @@ def main() -> int:
         allow_origin_regex=ALLOWED_ORIGIN_RE,
         allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["*"],
+        expose_headers=["Retry-After"],
         allow_private_network=True,
         max_age=600,
     )
@@ -244,9 +284,9 @@ def main() -> int:
     print()
     print("RaynETS DeepSeek helper")
     print(f"Local API: http://{HOST}:{PORT}/v1")
-    print("Keep this window open while you translate in RaynETS.")
+    print("Keep the helper running while you translate in RaynETS.")
     print("If a browser window opens, sign in to chat.deepseek.com to refresh the session.")
-    print("Press Ctrl+C to stop.")
+    print("It starts again when you sign in to your computer.")
     print()
     try:
         uvicorn.run(wrapped, host=HOST, port=PORT, log_level="info")
@@ -261,15 +301,15 @@ if __name__ == "__main__":
     [System.IO.File]::WriteAllText($Launcher, $LauncherCode, (New-Object System.Text.UTF8Encoding($false)))
 
     Say "Creating a helper starter and turning on start at sign-in"
+    $VenvPythonw = Join-Path $VenvDir "Scripts\pythonw.exe"
+    if (-not (Test-Path -LiteralPath $VenvPythonw)) { $VenvPythonw = $VenvPython }
     $HelperBat = Join-Path $DataDir "DeepSeek Helper.bat"
     $HelperLines = @(
         "@echo off",
         "setlocal",
-        'cd /d "%~dp0Deepseek-API"',
+        ('cd /d "' + $AppDir + '"'),
         'set "PYTHONUTF8=1"',
-        'if not exist "session\session.json" ".venv\Scripts\python.exe" -m deepseek.auth',
-        '".venv\Scripts\python.exe" "raynets_launcher.py"',
-        "if errorlevel 1 pause"
+        ('start "" "' + $VenvPythonw + '" "' + $Launcher + '"')
     )
     [System.IO.File]::WriteAllText($HelperBat, ($HelperLines -join "`r`n") + "`r`n", [System.Text.Encoding]::ASCII)
     $Programs = [Environment]::GetFolderPath("Programs")
@@ -281,7 +321,7 @@ if __name__ == "__main__":
         $StartupLines = @(
             "@echo off",
             'set "PYTHONUTF8=1"',
-            ('start "RaynETS DeepSeek Helper" /min "' + $VenvPython + '" "' + $Launcher + '"')
+            ('start "" "' + $VenvPythonw + '" "' + $Launcher + '"')
         )
         [System.IO.File]::WriteAllText((Join-Path $Startup "RaynETS DeepSeek Helper.bat"), ($StartupLines -join "`r`n") + "`r`n", [System.Text.Encoding]::ASCII)
     }
@@ -299,12 +339,13 @@ if __name__ == "__main__":
         } else {
             Say "Found a saved DeepSeek sign-in."
         }
-        Say "Starting the DeepSeek helper. Keep this window open while you translate."
-        Write-Host "Start it again from the Start menu: RaynETS DeepSeek Helper. It also starts when you sign in."
-        & $VenvPython $Launcher
     } finally {
         Pop-Location
     }
+    Say "Starting the DeepSeek helper in the background"
+    Start-Process -FilePath $VenvPythonw -ArgumentList ('"' + $Launcher + '"') -WorkingDirectory $AppDir -WindowStyle Hidden
+    Write-Host "The helper runs in the background. It starts again when you sign in to your computer."
+    Write-Host "You can close this window."
 } catch {
     Write-Host ""
     Write-Host ("[ERROR] " + $_.Exception.Message) -ForegroundColor Red

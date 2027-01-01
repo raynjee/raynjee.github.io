@@ -133,9 +133,11 @@ export function DeepSeekHelperStatusPanel() {
               {status === null
                 ? "Looking for the local server at 127.0.0.1:8000."
                 : running && signedIn
-                  ? "Keep the helper window open while you translate. It also starts when you sign in to your computer."
+                  ? status.sessionFresh === false
+                    ? "The saved sign-in is over 6 hours old. The helper refreshes it from your browser the next time you translate. If a browser window opens, sign in to chat.deepseek.com there."
+                    : "The helper runs in the background. It also starts when you sign in to your computer."
                   : running
-                    ? "Close the helper window, then open RaynETS DeepSeek Helper again and sign in to chat.deepseek.com in the browser window that opens."
+                    ? "The helper opens a browser window to sign in to chat.deepseek.com when you start translating. Sign in there once, then translation continues."
                     : "Run the setup file again, or open RaynETS DeepSeek Helper from the Start menu (Windows) or app list (Linux)."}
             </p>
           </div>
@@ -190,7 +192,7 @@ export function DeepSeekHelperStatusPanel() {
       )}
 
       <div className="mt-3 border-t border-border pt-3 text-xs text-muted-foreground leading-relaxed">
-        <span className="font-medium text-foreground">Start helper again:</span> on Windows, open
+        <span className="font-medium text-foreground">Start the helper:</span> on Windows, open
         RaynETS DeepSeek Helper from the Start menu or run{" "}
         <code className="font-mono text-foreground break-all">
           %LOCALAPPDATA%\RaynETS\DeepSeek Helper.bat
@@ -199,7 +201,7 @@ export function DeepSeekHelperStatusPanel() {
         <code className="font-mono text-foreground break-all">
           ~/.local/share/raynets/start-helper.sh
         </code>
-        . To restart a running helper, close its window first.
+        . It runs in the background and starts again when you sign in to your computer.
       </div>
     </div>
   );

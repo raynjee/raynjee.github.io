@@ -42,6 +42,12 @@ else
   die "curl or wget is required to download the helper. Install one of them and run this file again."
 fi
 
+# Stop an older RaynETS helper so the new code and port are free.
+if command -v pkill >/dev/null 2>&1; then
+  pkill -f "$LAUNCHER" 2>/dev/null || true
+  sleep 1 || true
+fi
+
 say "Downloading the latest DeepSeek helper"
 mkdir -p "$DATA_DIR" "$APP_DIR" || die "Could not create $APP_DIR."
 TMP_DIR="$(mktemp -d)" || die "Could not create a temporary folder."
@@ -134,6 +140,8 @@ from __future__ import annotations
 import json
 import os
 import socket
+import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -168,11 +176,24 @@ class StatusMiddleware:
                     if version_file.is_file()
                     else ""
                 )
+                session_file = ROOT / "session" / "session.json"
+                signed_in = session_file.is_file()
+                session_fresh = False
+                if signed_in:
+                    try:
+                        session_data = json.loads(
+                            session_file.read_text(encoding="utf-8")
+                        )
+                        captured_at = float(session_data.get("captured_at", 0))
+                        session_fresh = (time.time() - captured_at) < 6 * 60 * 60
+                    except Exception:
+                        session_fresh = False
                 body = json.dumps(
                     {
                         "app": "raynets-deepseek-helper",
                         "version": version,
-                        "signed_in": (ROOT / "session" / "session.json").is_file(),
+                        "signed_in": signed_in,
+                        "session_fresh": session_fresh,
                     }
                 ).encode("utf-8")
                 await send(
@@ -198,12 +219,30 @@ def port_in_use(host: str, port: int) -> bool:
         return False
 
 
+def ensure_log_streams() -> None:
+    """Give pythonw (no console window) a log file for prints and server logs."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    log_path = ROOT / "raynets-helper.log"
+    try:
+        if log_path.is_file() and log_path.stat().st_size > 1_000_000:
+            log_path.unlink()
+        stream = open(log_path, "a", encoding="utf-8", buffering=1)
+    except OSError:
+        return
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
+
+
 def main() -> int:
+    ensure_log_streams()
     if port_in_use(HOST, PORT):
         print(
             f"Port {PORT} is already in use. If the RaynETS DeepSeek helper is already "
-            "running, close its window before starting it again. Otherwise close the "
-            "other program and start the helper again."
+            "running, stop it first. Otherwise close the other program and start the "
+            "helper again."
         )
         return 1
     try:
@@ -221,6 +260,7 @@ def main() -> int:
         allow_origin_regex=ALLOWED_ORIGIN_RE,
         allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["*"],
+        expose_headers=["Retry-After"],
         allow_private_network=True,
         max_age=600,
     )
@@ -228,9 +268,9 @@ def main() -> int:
     print()
     print("RaynETS DeepSeek helper")
     print(f"Local API: http://{HOST}:{PORT}/v1")
-    print("Keep this window open while you translate in RaynETS.")
+    print("Keep the helper running while you translate in RaynETS.")
     print("If a browser window opens, sign in to chat.deepseek.com to refresh the session.")
-    print("Press Ctrl+C to stop.")
+    print("It starts again when you sign in to your computer.")
     print()
     try:
         uvicorn.run(wrapped, host=HOST, port=PORT, log_level="info")
@@ -248,12 +288,14 @@ say "Creating a helper starter and turning on start at sign-in"
 START_SCRIPT="$DATA_DIR/start-helper.sh"
 cat > "$START_SCRIPT" <<RAYNETS_START
 #!/usr/bin/env bash
+# Start the RaynETS DeepSeek helper in the background.
 set -u
 cd "$APP_DIR" || exit 1
-if [ ! -f "session/session.json" ]; then
-  PYTHONUTF8=1 "$VENV_PY" -m deepseek.auth || true
+if command -v setsid >/dev/null 2>&1; then
+  setsid env PYTHONUTF8=1 "$VENV_PY" "$LAUNCHER" >>"$APP_DIR/raynets-helper.log" 2>&1 </dev/null &
+else
+  nohup env PYTHONUTF8=1 "$VENV_PY" "$LAUNCHER" >>"$APP_DIR/raynets-helper.log" 2>&1 </dev/null &
 fi
-exec env PYTHONUTF8=1 "$VENV_PY" "$LAUNCHER"
 RAYNETS_START
 chmod +x "$START_SCRIPT"
 
@@ -266,7 +308,7 @@ Type=Application
 Name=RaynETS DeepSeek Helper
 Comment=Start the local DeepSeek helper for RaynETS
 Exec=bash "$START_SCRIPT"
-Terminal=true
+Terminal=false
 Categories=Utility;
 RAYNETS_DESKTOP
 cat > "$AUTOSTART_DIR/raynets-deepseek-helper.desktop" <<RAYNETS_AUTOSTART
@@ -287,6 +329,7 @@ else
   say "Found a saved DeepSeek sign-in."
 fi
 
-say "Starting the DeepSeek helper. Keep this window open while you translate."
-printf 'Start it again from your app list: RaynETS DeepSeek Helper. It also starts when you sign in.\n'
-exec env PYTHONUTF8=1 "$VENV_PY" "$LAUNCHER"
+say "Starting the DeepSeek helper in the background"
+bash "$START_SCRIPT"
+printf 'The helper runs in the background and starts again when you sign in.\n'
+printf 'You can close this window. Check its status in RaynETS Settings.\n'

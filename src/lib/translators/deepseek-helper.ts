@@ -5,6 +5,8 @@ export const DEEPSEEK_HELPER_URL = "http://127.0.0.1:8000";
 export interface DeepSeekHelperStatus {
   running: boolean;
   signedIn: boolean;
+  /** False when the saved sign-in is over 6 hours old and will refresh. */
+  sessionFresh: boolean;
   /** Commit id of the installed helper, or "" when unknown. */
   version: string;
 }
@@ -16,15 +18,21 @@ export async function fetchDeepSeekHelperStatus(): Promise<DeepSeekHelperStatus>
       cache: "no-store",
       signal: AbortSignal.timeout(3_000),
     });
-    if (!res.ok) return { running: false, signedIn: false, version: "" };
-    const data = (await res.json()) as { signed_in?: unknown; version?: unknown };
+    if (!res.ok) return { running: false, signedIn: false, sessionFresh: false, version: "" };
+    const data = (await res.json()) as {
+      signed_in?: unknown;
+      session_fresh?: unknown;
+      version?: unknown;
+    };
     return {
       running: true,
       signedIn: data.signed_in === true,
+      // Older helpers do not report session freshness; assume fresh.
+      sessionFresh: data.session_fresh !== false,
       version: typeof data.version === "string" ? data.version : "",
     };
   } catch {
-    return { running: false, signedIn: false, version: "" };
+    return { running: false, signedIn: false, sessionFresh: false, version: "" };
   }
 }
 

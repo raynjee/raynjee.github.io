@@ -534,6 +534,7 @@ export default function Glossary() {
               temperature: 0.35,
               maxOutputTokens: 8192,
               signal: controller.signal,
+              waitForHelper: true,
             });
           } finally {
             window.clearInterval(watch);

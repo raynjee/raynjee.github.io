@@ -63,7 +63,7 @@ function networkErrorMessage(id: OpenAICompatId): string {
     return "Could not reach the NVIDIA relay. Check your internet connection and try again.";
   }
   if (id === "deepseek") {
-    return "Could not reach the DeepSeek helper at 127.0.0.1:8000. Open Settings, click DeepSeek, and start the helper again.";
+    return "Could not reach the DeepSeek helper at 127.0.0.1:8000. Start RaynETS DeepSeek Helper from the Start menu or app list, then try again.";
   }
   return `Could not reach ${meta.name}. Check your internet connection and try again.`;
 }
@@ -340,6 +340,7 @@ export async function callOpenAIRaw(
         init,
         DEEPSEEK_TIMEOUT_MS,
         request.signal,
+        request.waitForHelper === true,
       );
     }
     const ctrl = new AbortController();
@@ -436,6 +437,8 @@ export async function callOpenAI(
     temperature: req.quality === "high" ? 0.35 : req.quality === "balanced" ? 0.5 : 0.7,
     maxOutputTokens: 8192,
     signal: req.signal,
+    // Translations wait for a closed DeepSeek helper, then continue.
+    waitForHelper: true,
   });
   return { paragraphs: parseNumberedResponse(text, req.paragraphs), cachedCount: 0 };
 }

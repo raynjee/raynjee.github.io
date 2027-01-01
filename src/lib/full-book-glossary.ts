@@ -127,6 +127,7 @@ export async function extractFullBookGlossary(options: {
             temperature: 0.25,
             maxOutputTokens: 8192,
             signal: controller.signal,
+            waitForHelper: true,
           });
         } finally {
           window.clearInterval(watch);

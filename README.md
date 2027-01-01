@@ -81,8 +81,8 @@ your computer:
 The setup file checks for Python 3.9+ (Windows installs it with winget when missing),
 downloads the latest helper, installs its packages and Chromium, opens a browser once so
 you can sign in to chat.deepseek.com and pass the human check, then starts a local server
-at `http://127.0.0.1:8000/v1` with the CORS headers the studio needs. Keep the helper
-window open while you translate. The helper is stored in
+at `http://127.0.0.1:8000/v1` with the CORS headers the studio needs. On Windows the
+helper runs in the background with no window. The helper is stored in
 `%LOCALAPPDATA%\RaynETS\Deepseek-API` on Windows and
 `~/.local/share/raynets/Deepseek-API` on Linux.
 
@@ -90,7 +90,12 @@ The setup also adds a starter and turns on start at sign-in: `RaynETS DeepSeek H
 the Start menu (Windows, also `%LOCALAPPDATA%\RaynETS\DeepSeek Helper.bat`) or the app list
 (Linux, also `~/.local/share/raynets/start-helper.sh` when `XDG_DATA_HOME` is not set).
 Run the setup file again to update the helper; your sign-in and Python environment are
-kept. To stop a running helper, close its window.
+kept, and a running helper is stopped and started again with the new code.
+
+When the helper is not running, translation requests wait for it and continue by itself
+when it answers. A notice at the top of the studio shows the wait and the start steps.
+If the helper needs a new DeepSeek sign-in, it opens a browser window and the request
+continues after the sign-in.
 
 **Settings → DeepSeek** shows live helper status: running, signed in, or not running. It
 also has **Check again**, **Check for updates** (against the helper repository), and the

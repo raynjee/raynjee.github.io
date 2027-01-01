@@ -1,7 +1,6 @@
-import { useEffect, useState } from "react";
 import { Clock } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { getDeepSeekGateStatus } from "@/lib/translators/deepseek-gate";
+import { useDeepSeekGateStatus } from "@/hooks/use-deepseek-gate-status";
 
 /**
  * Shows the gate's countdown while this page is translating with DeepSeek.
@@ -14,12 +13,7 @@ export function DeepSeekWaitNotice({
   className?: string;
   canStop?: boolean;
 }) {
-  const [gate, setGate] = useState(() => getDeepSeekGateStatus());
-
-  useEffect(() => {
-    const id = window.setInterval(() => setGate(getDeepSeekGateStatus()), 500);
-    return () => window.clearInterval(id);
-  }, []);
+  const gate = useDeepSeekGateStatus();
 
   if (gate.waitReason !== "rate-limit") return null;
   const seconds = Math.max(1, Math.ceil(gate.waitMs / 1000));

@@ -3,20 +3,26 @@
 // requests per minute per client IP, including /v1/models. This gate sends one
 // request at a time, spaces their starts over a 60-second window, retries a 429
 // after the advised delay, and lets callers cancel a request that is still
-// waiting for its turn.
+// waiting for its turn. Translation requests can also wait for the helper when
+// it is closed or not started yet, then continue on their own.
+
+import { DEEPSEEK_HELPER_URL } from "./deepseek-helper";
 
 export const DEEPSEEK_RPM = 30;
 export const DEEPSEEK_WINDOW_MS = 60_000;
 const MAX_429_RETRIES = 3;
 const MIN_RETRY_MS = 1_000;
 const MAX_RETRY_MS = 65_000;
+/** How often to check whether the local helper answers again. */
+const HELPER_POLL_MS = 2_000;
+const HELPER_PROBE_TIMEOUT_MS = 2_500;
 
 export interface DeepSeekGateStatus {
   used: number;
   limit: number;
   /** True while one request is in flight. */
   active: boolean;
-  waitReason: "rate-limit" | "busy" | null;
+  waitReason: "rate-limit" | "busy" | "helper" | "sign-in" | "refresh" | null;
   waitMs: number;
 }
 
@@ -25,10 +31,19 @@ interface Job {
   init: RequestInit;
   timeoutMs: number;
   signal?: AbortSignal;
-  /** True while queued or waiting for a rate slot; false during fetch. */
+  /** True while queued or waiting for a rate slot or the helper. */
   waiting: boolean;
+  waitForHelper: boolean;
   resolve: (res: Response) => void;
   reject: (err: unknown) => void;
+}
+
+interface HelperProbe {
+  reachable: boolean;
+  /** From the launcher's status endpoint; null when unknown. */
+  signedIn: boolean | null;
+  /** True when the saved sign-in is under 6 hours old; null when unknown. */
+  sessionFresh: boolean | null;
 }
 
 const callTimes: number[] = [];
@@ -36,6 +51,9 @@ const jobs: Job[] = [];
 let active = false;
 let pumping = false;
 let retryUntil = 0;
+let helperOffline = false;
+let helperSignedIn: boolean | null = null;
+let helperSessionFresh: boolean | null = null;
 
 function waitAbortError(): Error {
   const error = new Error("DeepSeek request cancelled while waiting.");
@@ -57,6 +75,11 @@ function nextSlotWait(now: number): number {
   prune(now);
   if (callTimes.length < DEEPSEEK_RPM) return 0;
   return Math.max(50, callTimes[0] + DEEPSEEK_WINDOW_MS - now + 50);
+}
+
+function removeCallTime(at: number) {
+  const index = callTimes.indexOf(at);
+  if (index >= 0) callTimes.splice(index, 1);
 }
 
 /** Wait for `ms`. Resolves true when the signal aborts the wait. */
@@ -85,6 +108,44 @@ function parseRetryAfterMs(res: Response): number | undefined {
   return undefined;
 }
 
+/** Ask the local launcher whether the helper answers and is signed in. */
+async function probeHelper(): Promise<HelperProbe> {
+  try {
+    const res = await fetch(`${DEEPSEEK_HELPER_URL}/raynets/status`, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(HELPER_PROBE_TIMEOUT_MS),
+    });
+    if (!res.ok) return { reachable: true, signedIn: null, sessionFresh: null };
+    const data = (await res.json().catch(() => null)) as {
+      signed_in?: unknown;
+      session_fresh?: unknown;
+    } | null;
+    return {
+      reachable: true,
+      signedIn: typeof data?.signed_in === "boolean" ? data.signed_in : null,
+      sessionFresh: typeof data?.session_fresh === "boolean" ? data.session_fresh : null,
+    };
+  } catch {
+    // Connection refused, blocked, or timed out: the helper did not answer.
+    return { reachable: false, signedIn: null, sessionFresh: null };
+  }
+}
+
+/** Poll the helper until it answers again. Cancelled by the request signal. */
+async function waitForHelper(job: Job): Promise<HelperProbe> {
+  helperOffline = true;
+  try {
+    for (;;) {
+      // Wait first: the caller just probed and found the helper offline.
+      if (await wait(HELPER_POLL_MS, job.signal)) throw waitAbortError();
+      const probe = await probeHelper();
+      if (probe.reachable) return probe;
+    }
+  } finally {
+    helperOffline = false;
+  }
+}
+
 async function runJob(job: Job): Promise<Response> {
   for (let attempt = 0; ; attempt++) {
     // Wait for a slot in the 30-per-minute window.
@@ -96,19 +157,65 @@ async function runJob(job: Job): Promise<Response> {
       if (await wait(waitMs, job.signal)) throw waitAbortError();
     }
     if (job.signal?.aborted) throw waitAbortError();
-
     job.waiting = false;
-    callTimes.push(Date.now());
+
+    // Translation requests wait for a closed helper instead of failing.
+    if (job.waitForHelper) {
+      helperSignedIn = null;
+      helperSessionFresh = null;
+      let probe: HelperProbe;
+      try {
+        probe = await probeHelper();
+        if (!probe.reachable) {
+          job.waiting = true;
+          probe = await waitForHelper(job);
+        }
+      } catch (error) {
+        helperSignedIn = null;
+        helperSessionFresh = null;
+        throw error;
+      }
+      if (job.signal?.aborted) throw waitAbortError();
+      job.waiting = false;
+      helperSignedIn = probe.signedIn;
+      helperSessionFresh = probe.sessionFresh;
+    }
+
+    const slotAt = Date.now();
+    callTimes.push(slotAt);
     active = true;
-    let res: Response;
+    let res: Response | null = null;
+    let fetchError: unknown = null;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), job.timeoutMs);
     try {
       res = await fetch(job.url, { ...job.init, signal: ctrl.signal });
+    } catch (error) {
+      fetchError = error;
     } finally {
       clearTimeout(timer);
       active = false;
     }
+    if (res === null) {
+      const name = (fetchError as Error | undefined)?.name ?? "";
+      if (name !== "AbortError") {
+        // A connection failure means the helper never saw this call, so free
+        // the rate slot. Timeouts keep their slot.
+        removeCallTime(slotAt);
+        helperSignedIn = null;
+        helperSessionFresh = null;
+        if (job.waitForHelper) {
+          // The helper stopped between the check and the request. Wait for it
+          // to answer again, then retry.
+          if (await wait(HELPER_POLL_MS, job.signal)) throw waitAbortError();
+          attempt--;
+          continue;
+        }
+      }
+      throw fetchError;
+    }
+    helperSignedIn = null;
+    helperSessionFresh = null;
     if (res.status !== 429 || attempt >= MAX_429_RETRIES) return res;
 
     // The helper is rate limited. Wait for its advised delay, then retry.
@@ -151,13 +258,14 @@ async function pump() {
  * Run one DeepSeek HTTP call. All calls share one serial queue, so the local
  * server never gets two requests at the same time. `timeoutMs` starts only
  * when the request is sent. An abort signal cancels the call only while it is
- * still waiting in the queue or for a rate slot.
+ * still waiting in the queue, for a rate slot, or for the helper.
  */
 export function deepseekQueuedFetch(
   url: string,
   init: RequestInit,
   timeoutMs: number,
   signal?: AbortSignal,
+  waitForHelper = false,
 ): Promise<Response> {
   if (signal?.aborted) return Promise.reject(waitAbortError());
   return new Promise<Response>((resolve, reject) => {
@@ -168,6 +276,7 @@ export function deepseekQueuedFetch(
       timeoutMs,
       signal,
       waiting: true,
+      waitForHelper,
       resolve: (res) => {
         if (settled) return;
         settled = true;
@@ -196,7 +305,13 @@ export function getDeepSeekGateStatus(): DeepSeekGateStatus {
   prune(now);
   let waitReason: DeepSeekGateStatus["waitReason"] = null;
   let waitMs = 0;
-  if (retryUntil > now) {
+  if (helperOffline) {
+    waitReason = "helper";
+  } else if (active && helperSignedIn === false) {
+    waitReason = "sign-in";
+  } else if (active && helperSessionFresh === false) {
+    waitReason = "refresh";
+  } else if (retryUntil > now) {
     waitReason = "rate-limit";
     waitMs = retryUntil - now;
   } else if (!active && jobs.length > 0) {
