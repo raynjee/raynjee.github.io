@@ -127,6 +127,20 @@ interface ReadAloudProps {
   onParagraphChange?: (readableIdx: number) => void;
 }
 
+// One paragraph of Kokoro audio, buffered while earlier paragraphs play.
+type KokoroClip = {
+  chunks: ArrayBuffer[];
+  speed: number;
+  done: boolean;
+  error: string | null;
+  cancelled: boolean;
+  jobId: number | null;
+  wake: (() => void) | null;
+};
+
+// How many paragraphs ahead Kokoro prepares while the current one plays.
+const KOKORO_LOOKAHEAD = 4;
+
 export function ReadAloud({
   paragraphs,
   documentId,
@@ -245,7 +259,9 @@ export function ReadAloud({
   const [kokoroPreparing, setKokoroPreparing] = useState(false);
   const pausedRef = useRef(false);
   const kokoroJobRef = useRef(0);
-  const currentKokoroJobRef = useRef<number | null>(null);
+  const kokoroClipsRef = useRef<Map<number, KokoroClip>>(new Map());
+  const kokoroSessionClaimedRef = useRef(false);
+  const activeKokoroClipRef = useRef<KokoroClip | null>(null);
   const kokoroSpeedRef = useRef(1);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
@@ -271,14 +287,26 @@ export function ReadAloud({
     stop?.();
   }, []);
 
+  const clearKokoroClips = useCallback(() => {
+    const clips = kokoroClipsRef.current;
+    for (const clip of clips.values()) {
+      if (clip.jobId != null && !clip.done) {
+        try { kokoroEngine.cancel(clip.jobId); } catch { /* noop */ }
+      }
+      const wake = clip.wake;
+      clip.wake = null;
+      wake?.();
+    }
+    clips.clear();
+    kokoroSessionClaimedRef.current = false;
+  }, []);
+
   const cancelKokoro = useCallback(() => {
     kokoroJobRef.current += 1;
-    const job = currentKokoroJobRef.current;
-    currentKokoroJobRef.current = null;
-    if (job != null) kokoroEngine.cancel(job);
+    clearKokoroClips();
     stopKokoroAudio();
     setKokoroPreparing(false);
-  }, [stopKokoroAudio]);
+  }, [clearKokoroClips, stopKokoroAudio]);
 
   const advanceRequestedRef = useRef(false);
   const isMountedRef = useRef(true);
@@ -288,12 +316,10 @@ export function ReadAloud({
       isMountedRef.current = false;
       try { window.speechSynthesis.cancel(); } catch { /* noop */ }
       kokoroJobRef.current += 1;
-      const job = currentKokoroJobRef.current;
-      currentKokoroJobRef.current = null;
-      if (job != null) kokoroEngine.cancel(job);
+      clearKokoroClips();
       stopKokoroAudio();
     };
-  }, [stopKokoroAudio]);
+  }, [clearKokoroClips, stopKokoroAudio]);
 
   const readable = useMemo(
     () => paragraphs.filter((p) => typeof p === "string" && p.trim().length > 0),
@@ -428,21 +454,89 @@ export function ReadAloud({
     [],
   );
 
+  const ensureKokoroClip = useCallback(
+    (idx: number, text: string, voice: KokoroVoiceId, speed: number): KokoroClip => {
+      const clips = kokoroClipsRef.current;
+      const existing = clips.get(idx);
+      if (existing && !existing.cancelled) return existing;
+      if (existing) clips.delete(idx);
+      const clip: KokoroClip = {
+        chunks: [],
+        speed,
+        done: false,
+        error: null,
+        cancelled: false,
+        jobId: null,
+        wake: null,
+      };
+      clips.set(idx, clip);
+      const wakeClip = () => {
+        const wake = clip.wake;
+        clip.wake = null;
+        wake?.();
+      };
+      const handlers = {
+        onChunk: (wav: ArrayBuffer) => {
+          clip.chunks.push(wav);
+          wakeClip();
+        },
+        onDone: () => {
+          clip.done = true;
+          wakeClip();
+        },
+        onError: (message: string) => {
+          clip.error = message;
+          clip.done = true;
+          wakeClip();
+        },
+        onCancel: () => {
+          clip.cancelled = true;
+          clip.done = true;
+          wakeClip();
+          // Stop the current audio at once if another player took over the engine.
+          if (activeKokoroClipRef.current === clip) stopKokoroAudio();
+        },
+      };
+      if (!kokoroSessionClaimedRef.current) {
+        // First clip of a reading session: settle jobs from any other player.
+        kokoroSessionClaimedRef.current = true;
+        clip.jobId = kokoroEngine.generate(text, voice, speed, handlers).id;
+      } else {
+        clip.jobId = kokoroEngine.enqueue(text, voice, speed, handlers).id;
+      }
+      return clip;
+    },
+    [stopKokoroAudio],
+  );
+
+  // Queue the next paragraphs so they are ready before the current one ends.
+  const prefetchKokoro = useCallback(
+    (fromIdx: number, voice: KokoroVoiceId, speed: number, session: number) => {
+      if (kokoroEngine.getState().status !== "ready") return;
+      const list = ctxRef.current.readable;
+      const end = Math.min(list.length - 1, fromIdx + KOKORO_LOOKAHEAD - 1);
+      for (let i = fromIdx; i <= end; i++) {
+        if (kokoroJobRef.current !== session) return;
+        const text = list[i];
+        if (!text) continue;
+        ensureKokoroClip(i, text, voice, speed);
+      }
+    },
+    [ensureKokoroClip],
+  );
+
   const speakKokoro = useCallback(
     (idx: number) => {
       const ctx = ctxRef.current;
       const text = ctx.readable[idx];
       if (!text) return;
 
-      const jobId = ++kokoroJobRef.current;
-      const previousJob = currentKokoroJobRef.current;
-      currentKokoroJobRef.current = null;
-      if (previousJob != null) kokoroEngine.cancel(previousJob);
-      stopKokoroAudio();
+      // One session covers every paragraph until a stop, jump, voice change,
+      // or another player takes over the shared engine.
+      const session = kokoroJobRef.current;
       try { window.speechSynthesis.cancel(); } catch { /* noop */ }
       pausedRef.current = false;
       setPaused(false);
-      setKokoroPreparing(true);
       setCurrentIdx(idx);
       onParagraphChangeRef.current?.(idx);
 
@@ -450,13 +544,6 @@ export function ReadAloud({
       const speed = ctx.prefs.rate;
       kokoroSpeedRef.current = speed;
 
-      const queue: ArrayBuffer[] = [];
-      const jobState: { done: boolean; error: string | null; cancelled: boolean } = {
-        done: false,
-        error: null,
-        cancelled: false,
-      };
-      let wake: (() => void) | null = null;
       let stallTimer: ReturnType<typeof setTimeout> | null = null;
       const stopTimer = () => {
         if (stallTimer != null) {
@@ -464,31 +551,13 @@ export function ReadAloud({
           stallTimer = null;
         }
       };
-      const notify = () => {
-        stopTimer();
-        const w = wake;
-        wake = null;
-        w?.();
-      };
-      const armTimer = () => {
-        stopTimer();
-        stallTimer = setTimeout(() => {
-          stallTimer = null;
-          if (jobState.done) return;
-          jobState.error = "The voice took too long to respond.";
-          jobState.done = true;
-          notify();
-        }, 120000);
-      };
 
       const fail = (err: unknown) => {
         stopTimer();
-        if (kokoroJobRef.current !== jobId || !isMountedRef.current) return;
-        // Stop this Kokoro job so it does not keep running behind the fallback.
+        if (kokoroJobRef.current !== session || !isMountedRef.current) return;
+        // Stop this Kokoro session so it does not keep running behind the fallback.
         kokoroJobRef.current += 1;
-        const job = currentKokoroJobRef.current;
-        currentKokoroJobRef.current = null;
-        if (job != null) kokoroEngine.cancel(job);
+        clearKokoroClips();
         stopKokoroAudio();
         setKokoroPreparing(false);
         const message = err instanceof Error ? err.message : String(err ?? "Unknown error");
@@ -508,57 +577,56 @@ export function ReadAloud({
       void (async () => {
         try {
           await kokoroEngine.load();
-          if (kokoroJobRef.current !== jobId || !isMountedRef.current) return;
-          const handle = kokoroEngine.generate(text, voice, speed, {
-            onChunk: (wav) => {
-              if (kokoroJobRef.current !== jobId) return;
-              stopTimer();
-              queue.push(wav);
-              notify();
-            },
-            onDone: () => {
-              jobState.done = true;
-              notify();
-            },
-            onError: (message) => {
-              jobState.error = message;
-              jobState.done = true;
-              notify();
-            },
-            onCancel: () => {
-              jobState.cancelled = true;
-              jobState.done = true;
-              notify();
-              if (kokoroJobRef.current !== jobId || !isMountedRef.current) return;
-              // Another player took over the shared Kokoro engine; stop this one.
-              kokoroJobRef.current += 1;
-              currentKokoroJobRef.current = null;
-              stopKokoroAudio();
-              setKokoroPreparing(false);
-              pausedRef.current = false;
-              setPaused(false);
-              setPlaying(false);
-            },
-          });
-          currentKokoroJobRef.current = handle.id;
+          if (kokoroJobRef.current !== session || !isMountedRef.current) return;
+          const clip = ensureKokoroClip(idx, text, voice, speed);
+          if (clip.error) {
+            fail(new Error(clip.error));
+            return;
+          }
+          kokoroSpeedRef.current = clip.speed;
+          // Prepare the following paragraphs while this one plays.
+          prefetchKokoro(idx + 1, voice, speed, session);
+          setKokoroPreparing(clip.chunks.length === 0 && !clip.done);
+          activeKokoroClipRef.current = clip;
 
-          while (kokoroJobRef.current === jobId && isMountedRef.current) {
-            if (queue.length === 0) {
-              if (jobState.done) break;
-              armTimer();
-              await new Promise<void>((resolve) => { wake = resolve; });
+          while (kokoroJobRef.current === session && isMountedRef.current && !clip.cancelled) {
+            if (clip.chunks.length === 0) {
+              if (clip.done) break;
+              setKokoroPreparing(true);
+              stallTimer = setTimeout(() => {
+                stallTimer = null;
+                if (clip.done || clip.cancelled) return;
+                clip.error = "The voice took too long to respond.";
+                clip.done = true;
+                const wake = clip.wake;
+                clip.wake = null;
+                wake?.();
+              }, 120000);
+              await new Promise<void>((resolve) => { clip.wake = resolve; });
+              stopTimer();
               continue;
             }
-            const wav = queue.shift()!;
+            const wav = clip.chunks.shift()!;
             setKokoroPreparing(false);
-            await playWavChunk(wav, jobId, speed);
+            await playWavChunk(wav, session, clip.speed);
           }
           stopTimer();
-          if (kokoroJobRef.current !== jobId || !isMountedRef.current) return;
-          if (currentKokoroJobRef.current === handle.id) currentKokoroJobRef.current = null;
-          if (jobState.cancelled) return;
-          if (jobState.error) {
-            fail(new Error(jobState.error));
+          if (activeKokoroClipRef.current === clip) activeKokoroClipRef.current = null;
+          if (kokoroJobRef.current !== session || !isMountedRef.current) return;
+          if (kokoroClipsRef.current.get(idx) === clip) kokoroClipsRef.current.delete(idx);
+          if (clip.cancelled) {
+            // Another player took over the shared engine; stop this one quietly.
+            kokoroJobRef.current += 1;
+            clearKokoroClips();
+            stopKokoroAudio();
+            setKokoroPreparing(false);
+            pausedRef.current = false;
+            setPaused(false);
+            setPlaying(false);
+            return;
+          }
+          if (clip.error) {
+            fail(new Error(clip.error));
             return;
           }
           speakImplRef.current(idx + 1);
@@ -568,8 +636,19 @@ export function ReadAloud({
         }
       })();
     },
-    [stopKokoroAudio, playWavChunk, persist],
+    [stopKokoroAudio, playWavChunk, persist, clearKokoroClips, ensureKokoroClip, prefetchKokoro],
   );
+
+  // After a model load or CPU restart, fill the look-ahead queue again while
+  // the current paragraph keeps playing.
+  useEffect(() => {
+    if (!playing || kokoroState.status !== "ready") return;
+    const ctx = ctxRef.current;
+    if (ctx.prefs.engine !== "kokoro") return;
+    const current = kokoroClipsRef.current.get(currentIdx);
+    if (!current || current.cancelled) return;
+    prefetchKokoro(currentIdx + 1, ctx.prefs.kokoroVoice, ctx.prefs.rate, kokoroJobRef.current);
+  }, [kokoroState.status, playing, currentIdx, prefetchKokoro]);
 
   speakImplRef.current = (idx: number) => {
     const ctx = ctxRef.current;

@@ -276,7 +276,8 @@ function load(): Promise<void> {
   return loadPromise;
 }
 
-function generate(
+// Add a job to the worker queue without stopping the jobs already running.
+function enqueue(
   text: string,
   voice: KokoroVoiceId,
   speed: number,
@@ -287,7 +288,23 @@ function generate(
     handlers.onError("The Kokoro voice is not ready.");
     return { id };
   }
-  // One job at a time: settle older jobs before starting a new one.
+  jobs.set(id, { text, voice, speed, wasmRetry: false, handlers });
+  worker.postMessage({ type: "generate", id, text, voice, speed });
+  return { id };
+}
+
+// Start a job and settle every older job first (used when a player starts).
+function generate(
+  text: string,
+  voice: KokoroVoiceId,
+  speed: number,
+  handlers: JobHandlers,
+): { id: number } {
+  if (!worker || state.status !== "ready") {
+    const id = nextJobId++;
+    handlers.onError("The Kokoro voice is not ready.");
+    return { id };
+  }
   for (const [oldId, oldJob] of jobs) {
     jobs.delete(oldId);
     try {
@@ -297,9 +314,7 @@ function generate(
     }
     oldJob.handlers.onCancel?.();
   }
-  jobs.set(id, { text, voice, speed, wasmRetry: false, handlers });
-  worker.postMessage({ type: "generate", id, text, voice, speed });
-  return { id };
+  return enqueue(text, voice, speed, handlers);
 }
 
 function cancel(id: number) {
@@ -325,5 +340,6 @@ export const kokoroEngine = {
   },
   load,
   generate,
+  enqueue,
   cancel,
 };

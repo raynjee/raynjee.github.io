@@ -28,7 +28,7 @@ let triedWebGpu = false;
 let device: "webgpu" | "wasm" = "wasm";
 let dtype: "fp32" | "q8" = "q8";
 let webgpuOk = false;
-let activeId = 0;
+const cancelledJobs = new Set<number>();
 let queue: Promise<void> = Promise.resolve();
 
 function post(message: unknown, transfer?: Transferable[]) {
@@ -172,78 +172,113 @@ function splitText(text: string): string[] {
   const closers = new Set(['"', "'", "”", "’", "»", ")", "]", "}"]);
   const cjkEnd = new Set(["。", "！", "？"]);
   const latinEnd = new Set([".", "!", "?", "…"]);
-  const chunks: string[] = [];
-  let current = "";
-  const flush = () => {
-    const trimmed = current.trim();
-    if (trimmed) chunks.push(...splitLong(trimmed));
-    current = "";
+
+  // Find sentence edges first, keeping raw source positions.
+  const segments: Array<{ start: number; end: number; hard: boolean }> = [];
+  let segStart = 0;
+  const pushSegment = (start: number, end: number, hard: boolean) => {
+    if (end > start && chars.slice(start, end).join("").trim()) {
+      segments.push({ start, end, hard });
+    }
   };
   let i = 0;
   while (i < chars.length) {
     const ch = chars[i];
     if (ch === "\n") {
-      flush();
+      pushSegment(segStart, i, true);
+      segStart = i + 1;
       i++;
       continue;
     }
-    current += ch;
     if (cjkEnd.has(ch)) {
       let j = i + 1;
-      while (j < chars.length && closers.has(chars[j])) {
-        current += chars[j];
-        j++;
-      }
+      while (j < chars.length && closers.has(chars[j])) j++;
+      pushSegment(segStart, j, false);
       i = j;
-      flush();
+      segStart = j;
       continue;
     }
     if (latinEnd.has(ch)) {
       let j = i + 1;
       while (j < chars.length && (latinEnd.has(chars[j]) || closers.has(chars[j]))) {
-        current += chars[j];
         j++;
       }
       const next = chars[j];
+      if (next === undefined || /\s/.test(next)) {
+        pushSegment(segStart, j, false);
+        segStart = j;
+        i = j;
+        continue;
+      }
       i = j;
-      if (next === undefined || /\s/.test(next)) flush();
       continue;
     }
     i++;
   }
-  flush();
+  pushSegment(segStart, chars.length, true);
+
+  // Group sentences up to MAX_CHUNK_CHARS. Each generate() call then speaks
+  // more text, with fewer audio joins and fewer gaps.
+  const chunks: string[] = [];
+  let groupStart = -1;
+  let groupEnd = -1;
+  const flushGroup = () => {
+    if (groupStart < 0) return;
+    const piece = chars.slice(groupStart, groupEnd).join("").trim();
+    if (piece) chunks.push(...splitLong(piece));
+    groupStart = -1;
+    groupEnd = -1;
+  };
+  for (const seg of segments) {
+    if (groupStart < 0) {
+      groupStart = seg.start;
+      groupEnd = seg.end;
+    } else {
+      const candidate = chars.slice(groupStart, seg.end).join("").trim();
+      if (Array.from(candidate).length <= MAX_CHUNK_CHARS) {
+        groupEnd = seg.end;
+      } else {
+        flushGroup();
+        groupStart = seg.start;
+        groupEnd = seg.end;
+      }
+    }
+    if (seg.hard) flushGroup();
+  }
+  flushGroup();
   return chunks;
 }
 
 async function runGenerate(req: GenerateRequest) {
-  if (activeId !== req.id) return;
   try {
+    if (cancelledJobs.has(req.id)) return;
     const model = tts ?? (await loadModel());
     tts = model;
-    if (activeId !== req.id) return;
     for (const piece of splitText(req.text)) {
-      if (activeId !== req.id) return;
+      if (cancelledJobs.has(req.id)) return;
       const audio = await model.generate(piece, {
         voice: req.voice as VoiceId,
         speed: req.speed,
       });
       if (device === "webgpu") webgpuOk = true;
-      if (activeId !== req.id) return;
+      if (cancelledJobs.has(req.id)) return;
       const wav = audio.toWav();
       post({ type: "chunk", id: req.id, wav }, [wav]);
-      // Let cancel or newer requests arrive between chunks.
+      // Let cancel messages arrive between chunks.
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
     }
-    if (activeId !== req.id) return;
+    if (cancelledJobs.has(req.id)) return;
     post({ type: "done", id: req.id });
   } catch (err) {
-    if (activeId !== req.id) return;
+    if (cancelledJobs.has(req.id)) return;
     post({
       type: "generate-error",
       id: req.id,
       message: err instanceof Error ? err.message : String(err),
       canFallback: device === "webgpu" && !webgpuOk && !forceWasm,
     });
+  } finally {
+    cancelledJobs.delete(req.id);
   }
 }
 
@@ -256,11 +291,11 @@ scope.onmessage = (event: MessageEvent<Request>) => {
     return;
   }
   if (msg.type === "cancel") {
-    if (activeId === msg.id) activeId = 0;
+    cancelledJobs.add(msg.id);
     return;
   }
   if (msg.type === "generate") {
-    activeId = msg.id;
+    // Jobs run one after another, in the order sent.
     queue = queue.then(() => runGenerate(msg)).catch(() => undefined);
   }
 };
