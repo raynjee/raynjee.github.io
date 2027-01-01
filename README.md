@@ -92,14 +92,18 @@ the Start menu (Windows, also `%LOCALAPPDATA%\RaynETS\DeepSeek Helper.bat`) or t
 Run the setup file again to update the helper; your sign-in and Python environment are
 kept, and a running helper is stopped and started again with the new code.
 
+While the helper runs, it refreshes the saved DeepSeek sign-in from its saved browser
+profile in the background about one hour before the 6-hour limit, so you rarely need
+to sign in again. If the saved sign-in cannot be refreshed, the helper opens a browser
+window on the next translation and the request continues after the sign-in.
+
 When the helper is not running, translation requests wait for it and continue by itself
 when it answers. A notice at the top of the studio shows the wait and the start steps.
-If the helper needs a new DeepSeek sign-in, it opens a browser window and the request
-continues after the sign-in.
 
 **Settings → DeepSeek** shows live helper status: running, signed in, or not running. It
-also has **Check again**, **Check for updates** (against the helper repository), and the
-start-helper instructions. The launcher serves this status at `/raynets/status`.
+also tells you when an older helper install needs the setup file again. It has **Check
+again**, **Check for updates** (against the helper repository), and the start-helper
+instructions. The launcher serves this status at `/raynets/status`.
 
 The helper handles one request at a time and allows 30 requests per minute, including
 model-list calls. The studio's DeepSeek gate queues requests, sends one at a time, spaces

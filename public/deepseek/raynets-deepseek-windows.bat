@@ -149,7 +149,8 @@ try {
 """RaynETS launcher for the local DeepSeek helper.
 
 Starts the Deepseek-API server on http://127.0.0.1:8000, adds CORS headers
-for the RaynETS web app, and reports status at /raynets/status.
+for the RaynETS web app, reports status at /raynets/status, and keeps the
+saved DeepSeek sign-in fresh in the background.
 """
 from __future__ import annotations
 
@@ -157,6 +158,7 @@ import json
 import os
 import socket
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -164,6 +166,33 @@ ROOT = Path(__file__).resolve().parent
 os.chdir(ROOT)
 HOST = "127.0.0.1"
 PORT = 8000
+# Bumped when the launcher changes so Settings can ask for a setup rerun.
+LAUNCHER_REVISION = 2
+
+SESSION_FILE = ROOT / "session" / "session.json"
+PROFILE_DIR = Path(os.getenv("DEEPSEEK_PROFILE_DIR", ROOT / "session" / "profile"))
+CHAT_URL = "https://chat.deepseek.com/"
+LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled"]
+# Deepseek-API trusts a saved sign-in for 6 hours. Refresh it from the saved
+# browser profile after 5 hours, while the helper runs, so translations rarely
+# need a new sign-in.
+SESSION_MAX_AGE = 6 * 60 * 60
+SESSION_REFRESH_AGE = 5 * 60 * 60
+SESSION_CHECK_SECONDS = 10 * 60
+SESSION_RETRY_SECONDS = 30 * 60
+SESSION_RETRY_MAX_SECONDS = 2 * 60 * 60
+SESSION_REFRESH_TIMEOUT = 20.0
+
+READ_TOKEN_JS = """
+() => {
+  try {
+    const raw = window.localStorage.getItem('userToken');
+    if (!raw) return null;
+    const o = JSON.parse(raw);
+    return (o && o.value) ? o.value : null;
+  } catch (e) { return null; }
+}
+"""
 
 ALLOWED_ORIGINS = [
     "https://wnepubtranslator-ykjdxn.freebuff.site",
@@ -175,6 +204,34 @@ ALLOWED_ORIGIN_RE = (
     r"|https://pv-[a-z0-9-]+\.freebuff\.site"
     r"|https://[a-z0-9-]+\.agent37\.app)$"
 )
+
+
+def read_session():
+    """Return the saved sign-in JSON, or None when it is missing or unreadable."""
+    try:
+        data = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def session_age():
+    """Age of the saved sign-in in seconds, or None when there is no saved sign-in."""
+    data = read_session()
+    if data is None:
+        return None
+    try:
+        return time.time() - float(data.get("captured_at", 0))
+    except Exception:
+        return None
+
+
+def save_session(data) -> None:
+    """Write the sign-in file in one step so readers never see half a file."""
+    SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temp = SESSION_FILE.with_name(f"session.json.{os.getpid()}.tmp")
+    temp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(temp, SESSION_FILE)
 
 
 class StatusMiddleware:
@@ -192,22 +249,14 @@ class StatusMiddleware:
                     if version_file.is_file()
                     else ""
                 )
-                session_file = ROOT / "session" / "session.json"
-                signed_in = session_file.is_file()
-                session_fresh = False
-                if signed_in:
-                    try:
-                        session_data = json.loads(
-                            session_file.read_text(encoding="utf-8")
-                        )
-                        captured_at = float(session_data.get("captured_at", 0))
-                        session_fresh = (time.time() - captured_at) < 6 * 60 * 60
-                    except Exception:
-                        session_fresh = False
+                signed_in = SESSION_FILE.is_file()
+                age = session_age()
+                session_fresh = age is not None and age < SESSION_MAX_AGE
                 body = json.dumps(
                     {
                         "app": "raynets-deepseek-helper",
                         "version": version,
+                        "launcher": LAUNCHER_REVISION,
                         "signed_in": signed_in,
                         "session_fresh": session_fresh,
                     }
@@ -252,6 +301,150 @@ def ensure_log_streams() -> None:
         sys.stderr = stream
 
 
+_refresh_lock = threading.Lock()
+
+
+def _read_page_token(page):
+    """Read localStorage.userToken, ignoring transient navigation errors."""
+    try:
+        return page.evaluate(READ_TOKEN_JS)
+    except Exception as error:
+        message = str(error).lower()
+        if "execution context was destroyed" in message or "navigation" in message:
+            return None
+        raise
+
+
+def refresh_saved_session(profile_dir=None, timeout=SESSION_REFRESH_TIMEOUT):
+    """Capture a DeepSeek token from the saved browser profile with no window.
+
+    Deepseek-API reads the token only once, right after opening chat.deepseek.com.
+    This waits until the page restores the saved token, then writes a fresh
+    captured_at so the server trusts the sign-in for another 6 hours. Returns
+    the new deepseek.auth.Session, or None when the profile is not signed in.
+    """
+    with _refresh_lock:
+        try:
+            from playwright.sync_api import sync_playwright
+            from deepseek import auth as ds_auth
+        except Exception as error:
+            print(f"[raynets] Could not load the browser sign-in refresh: {error}")
+            return None
+        target = PROFILE_DIR if profile_dir is None else Path(profile_dir)
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            with sync_playwright() as playwright:
+                try:
+                    context = playwright.chromium.launch_persistent_context(
+                        str(target),
+                        headless=True,
+                        channel="chrome",
+                        args=LAUNCH_ARGS,
+                    )
+                except Exception:
+                    context = playwright.chromium.launch_persistent_context(
+                        str(target), headless=True, args=LAUNCH_ARGS,
+                    )
+                try:
+                    page = context.pages[0] if context.pages else context.new_page()
+                    deadline = time.time() + timeout
+                    try:
+                        page.goto(
+                            CHAT_URL,
+                            wait_until="commit",
+                            timeout=int(min(60.0, timeout) * 1000),
+                        )
+                    except Exception as error:
+                        print(
+                            "[raynets] Sign-in refresh navigation was interrupted "
+                            f"({type(error).__name__})."
+                        )
+                    token = None
+                    while time.time() < deadline:
+                        try:
+                            token = _read_page_token(page)
+                        except Exception:
+                            token = None
+                        if token:
+                            break
+                        page.wait_for_timeout(1000)
+                    if not token:
+                        print("[raynets] Sign-in refresh found no saved DeepSeek token.")
+                        return None
+                    cookies = {c["name"]: c["value"] for c in context.cookies()}
+                    if not cookies:
+                        print("[raynets] Sign-in refresh found no saved DeepSeek cookies.")
+                        return None
+                    try:
+                        user_agent = page.evaluate("() => navigator.userAgent") or ""
+                    except Exception:
+                        user_agent = ""
+                    captured_at = time.time()
+                    session = ds_auth.Session(
+                        token=token,
+                        cookies=cookies,
+                        user_agent=user_agent,
+                        captured_at=captured_at,
+                    )
+                    save_session(
+                        {
+                            "token": token,
+                            "cookies": cookies,
+                            "user_agent": user_agent,
+                            "captured_at": captured_at,
+                        }
+                    )
+                    print("[raynets] Refreshed the saved DeepSeek sign-in in the background.")
+                    return session
+                finally:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+        except Exception as error:
+            print(f"[raynets] Sign-in refresh failed: {error}")
+            return None
+
+
+def session_keeper_step() -> bool:
+    """Refresh the saved sign-in once when it is close to the 6-hour limit.
+
+    Returns True when there is nothing to do or the refresh worked, so the
+    keeper can wait longer before it tries again after a failure.
+    """
+    age = session_age()
+    if age is None or age < SESSION_REFRESH_AGE:
+        return True
+    print(
+        f"[raynets] Saved sign-in is {int(age // 60)} minutes old. "
+        "Refreshing it in the background."
+    )
+    return refresh_saved_session() is not None
+
+
+def start_session_keeper() -> threading.Thread:
+    """Keep the saved sign-in fresh while the helper runs."""
+    def loop() -> None:
+        retry = SESSION_RETRY_SECONDS
+        while True:
+            try:
+                refreshed = session_keeper_step()
+            except Exception as error:
+                print(f"[raynets] Sign-in keeper error: {error}")
+                refreshed = False
+            if refreshed:
+                retry = SESSION_RETRY_SECONDS
+                delay = SESSION_CHECK_SECONDS
+            else:
+                delay = retry
+                retry = min(retry * 2, SESSION_RETRY_MAX_SECONDS)
+            time.sleep(delay)
+
+    thread = threading.Thread(target=loop, name="raynets-session-keeper", daemon=True)
+    thread.start()
+    return thread
+
+
 def main() -> int:
     ensure_log_streams()
     if port_in_use(HOST, PORT):
@@ -264,6 +457,10 @@ def main() -> int:
     try:
         import uvicorn
         from starlette.middleware.cors import CORSMiddleware
+        from deepseek import auth as ds_auth
+        # Use the patient refresh for every sign-in refresh, including the
+        # server's own refresh when DeepSeek rejects a token.
+        ds_auth._headless_refresh = refresh_saved_session
         from server.api import app
     except Exception as error:
         print(f"Could not load the DeepSeek helper: {error}")
@@ -285,9 +482,11 @@ def main() -> int:
     print("RaynETS DeepSeek helper")
     print(f"Local API: http://{HOST}:{PORT}/v1")
     print("Keep the helper running while you translate in RaynETS.")
+    print("The helper refreshes the saved DeepSeek sign-in in the background.")
     print("If a browser window opens, sign in to chat.deepseek.com to refresh the session.")
     print("It starts again when you sign in to your computer.")
     print()
+    start_session_keeper()
     try:
         uvicorn.run(wrapped, host=HOST, port=PORT, log_level="info")
     except KeyboardInterrupt:

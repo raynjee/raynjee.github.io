@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, Loader2, RefreshCw, RotateCcw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
+  DEEPSEEK_HELPER_LAUNCHER_REVISION,
   fetchDeepSeekHelperStatus,
   fetchLatestDeepSeekVersion,
   type DeepSeekHelperStatus,
@@ -79,7 +80,15 @@ export function DeepSeekHelperStatusPanel() {
             "This helper install does not report a version. Download and run the setup file again to update it.",
         });
       } else if (current.version === latest) {
-        setUpdate({ kind: "current", message: "The helper is up to date." });
+        if (current.launcherRevision < DEEPSEEK_HELPER_LAUNCHER_REVISION) {
+          setUpdate({
+            kind: "available",
+            message:
+              "A newer RaynETS helper update is available. Download and run the setup file again to update it. Your DeepSeek sign-in is kept.",
+          });
+        } else {
+          setUpdate({ kind: "current", message: "The helper is up to date." });
+        }
       } else {
         setUpdate({
           kind: "available",
@@ -102,6 +111,8 @@ export function DeepSeekHelperStatusPanel() {
 
   const running = status?.running ?? false;
   const signedIn = status?.signedIn ?? false;
+  const launcherOutdated =
+    running && status !== null && status.launcherRevision < DEEPSEEK_HELPER_LAUNCHER_REVISION;
   const stateLabel =
     status === null
       ? "Checking the helper…"
@@ -134,12 +145,24 @@ export function DeepSeekHelperStatusPanel() {
                 ? "Looking for the local server at 127.0.0.1:8000."
                 : running && signedIn
                   ? status.sessionFresh === false
-                    ? "The saved sign-in is over 6 hours old. The helper refreshes it from your browser the next time you translate. If a browser window opens, sign in to chat.deepseek.com there."
-                    : "The helper runs in the background. It also starts when you sign in to your computer."
+                    ? "The saved sign-in is over 6 hours old. The helper refreshes it from your saved browser sign-in in the background. If a browser window opens, sign in to chat.deepseek.com there."
+                    : launcherOutdated
+                      ? "The helper runs in the background. It also starts when you sign in to your computer."
+                      : "The helper runs in the background and keeps your DeepSeek sign-in fresh. It also starts when you sign in to your computer."
                   : running
                     ? "The helper opens a browser window to sign in to chat.deepseek.com when you start translating. Sign in there once, then translation continues."
                     : "Run the setup file again, or open RaynETS DeepSeek Helper from the Start menu (Windows) or app list (Linux)."}
             </p>
+            {launcherOutdated && (
+              <p
+                role="status"
+                className="mt-2 flex items-start gap-1.5 text-xs leading-relaxed text-primary"
+              >
+                <AlertCircle className="w-3.5 h-3.5 mt-0.5 shrink-0" strokeWidth={1.8} />
+                This helper was installed by an older RaynETS setup. Download and run the setup
+                file again to update it. Your DeepSeek sign-in is kept.
+              </p>
+            )}
           </div>
         </div>
         <div className="flex flex-wrap gap-2 shrink-0">
