@@ -131,9 +131,10 @@ function deepseekHelperError(apiMessage: string): { message: string; fatal: bool
       fatal: true,
     };
   }
-  if (/suspended|abuse/i.test(lower)) {
+  if (/limited this account|suspended|abuse|muted|banned|violation|under review/i.test(lower)) {
+    const accountDetail = detail.replace(/^DeepSeek limited this account:\s*/i, "");
     return {
-      message: `DeepSeek blocked this account: ${detail.slice(0, 120)}`,
+      message: `DeepSeek limited this account: ${accountDetail.slice(0, 140)}`,
       fatal: true,
     };
   }
@@ -151,9 +152,17 @@ function deepseekHelperError(apiMessage: string): { message: string; fatal: bool
       fatal: true,
     };
   }
-  if (/too many requests|rate.?limit|\b429\b/.test(lower)) {
+  if (
+    /too many requests|rate.?limit|busy|too frequent|too many messages|\b429\b/.test(lower)
+  ) {
     return {
       message: "DeepSeek's website is rate limiting the helper. The studio will wait and try again.",
+      fatal: false,
+    };
+  }
+  if (/returned an empty answer|empty answer/i.test(lower)) {
+    return {
+      message: "DeepSeek returned an empty answer. The studio will try again.",
       fatal: false,
     };
   }

@@ -167,7 +167,7 @@ os.chdir(ROOT)
 HOST = "127.0.0.1"
 PORT = 8000
 # Bumped when the launcher changes so Settings can ask for a setup rerun.
-LAUNCHER_REVISION = 4
+LAUNCHER_REVISION = 5
 
 SESSION_FILE = ROOT / "session" / "session.json"
 PROFILE_DIR = Path(os.getenv("DEEPSEEK_PROFILE_DIR", ROOT / "session" / "profile"))
@@ -178,7 +178,7 @@ LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled"]
 # so headless sign-in refresh presents a normal desktop Chrome user agent.
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/158.0.0.0 Safari/537.36"
+    "Chrome/159.0.0.0 Safari/537.36"
 )
 # A sign-in with more cookies than this makes the Cookie header too large for
 # DeepSeek's edge. Old sessions are captured again with only DeepSeek cookies.
@@ -444,6 +444,255 @@ def install_cookie_filter(ds_auth):
     ds_auth._capture_from_context = capture_filtered
 
 
+def install_deepseek_fixes(ds_client, ds_auth):
+    """Make the helper read the current DeepSeek web stream and its errors.
+
+    DeepSeek reports a blocked or limited reply inside an HTTP 200 stream: an
+    SSE error, toast or hint frame, or a plain JSON body for a muted account.
+    The upstream parser ignored those frames, so the helper returned an empty
+    answer and hid the real reason. The current stream also switches text
+    fragments without an "o" field and sends bare {"v": "..."} text deltas.
+    """
+    cls = getattr(ds_client, "DeepSeekClient", None)
+    if cls is None or getattr(cls, "_raynets_stream_fixed", False):
+        return
+    THINK = getattr(ds_client, "THINK", "THINK")
+    RESPONSE = getattr(ds_client, "RESPONSE", "RESPONSE")
+
+    def error_text(message):
+        text = " ".join(str(message or "").split())[:300] or "DeepSeek stopped the reply"
+        lower = text.lower()
+        for word in (
+            "suspend",
+            "muted",
+            "mute",
+            "banned",
+            "violation",
+            "under review",
+            "verify",
+            "verification",
+            "禁言",
+            "暂停",
+            "封禁",
+            "违规",
+        ):
+            if word in lower:
+                return f"DeepSeek limited this account: {text}"
+        for word in (
+            "too many",
+            "too frequent",
+            "rate limit",
+            "rate_limit",
+            "busy",
+            "try again later",
+            "稍后",
+            "频繁",
+            "繁忙",
+            "拥挤",
+        ):
+            if word in lower:
+                return f"DeepSeek is busy or rate limited: {text}"
+        return f"DeepSeek stopped the reply: {text}"
+
+    def frame_error(data):
+        """Return a clear message when this stream frame reports a failure."""
+        if not isinstance(data, dict):
+            return ""
+        inner = data.get("data")
+        if isinstance(inner, dict):
+            biz_msg = str(inner.get("biz_msg") or "")
+            biz_code = inner.get("biz_code")
+            try:
+                muted = int(biz_code) == 5
+            except (TypeError, ValueError):
+                muted = False
+            if muted or "mute" in biz_msg.lower():
+                return error_text(biz_msg or "user is muted")
+        toast = data.get("toast")
+        if isinstance(toast, dict) and str(toast.get("type", "")).lower() == "error":
+            return error_text(toast.get("content") or toast.get("msg"))
+        if isinstance(data.get("error"), str):
+            return error_text(data.get("error"))
+        candidates = [data]
+        if isinstance(data.get("v"), dict):
+            candidates.append(data["v"])
+        if isinstance(data.get("error"), dict):
+            candidates.append(data["error"])
+        for item in candidates:
+            if str(item.get("type", "")).lower() == "error":
+                return error_text(
+                    item.get("content") or item.get("msg") or item.get("message")
+                )
+        if data.get("code") not in (None, 0, "0") and data.get("msg"):
+            return error_text(data.get("msg"))
+        return ""
+
+    def parse_sse(lines, meta=None):
+        frag_kind = ""
+        fragment_id = None
+        emitted = {}
+        event = ""
+
+        def unseen(full):
+            if fragment_id is None:
+                return full
+            already = emitted.get(fragment_id, "")
+            if full.startswith(already):
+                emitted[fragment_id] = full
+                return full[len(already):]
+            if already.startswith(full) or already.endswith(full):
+                return ""
+            emitted[fragment_id] = already + full
+            return full
+
+        def apply_fragments(fragments):
+            nonlocal frag_kind, fragment_id
+            frag = None
+            if isinstance(fragments, list):
+                for item in reversed(fragments):
+                    if isinstance(item, dict):
+                        frag = item
+                        break
+            if frag is None:
+                return None
+            raw_id = frag.get("id")
+            fragment_id = raw_id if isinstance(raw_id, (int, str)) else None
+            kind = str(frag.get("type") or "")
+            if kind == THINK:
+                frag_kind = THINK
+            elif kind == RESPONSE:
+                frag_kind = RESPONSE
+            else:
+                frag_kind = ""
+                return None
+            seed = frag.get("content")
+            if not isinstance(seed, str) or not seed:
+                return None
+            text = unseen(seed)
+            return (frag_kind, text) if text else None
+
+        def append_text(text):
+            if not isinstance(text, str) or not text:
+                return None
+            if frag_kind not in (THINK, RESPONSE):
+                return None
+            if fragment_id is not None:
+                emitted[fragment_id] = emitted.get(fragment_id, "") + text
+            return frag_kind, text
+
+        def handle(data):
+            if not isinstance(data, dict):
+                return []
+            trouble = frame_error(data)
+            if trouble:
+                raise RuntimeError(trouble)
+            out = []
+            p = data.get("p")
+            o = data.get("o") or ""
+            v = data.get("v")
+            if isinstance(v, dict) and "response" in v:
+                if meta is not None:
+                    try:
+                        ds_client._capture_message_id(meta, v)
+                    except Exception:
+                        pass
+                response = v.get("response")
+                if isinstance(response, dict):
+                    piece = apply_fragments(response.get("fragments") or [])
+                    if piece:
+                        out.append(piece)
+                return out
+            if isinstance(p, str) and p:
+                if (
+                    p == "response/fragments"
+                    and o in ("", "SET", "APPEND")
+                    and isinstance(v, list)
+                ):
+                    piece = apply_fragments(v)
+                    if piece:
+                        out.append(piece)
+                elif p == "response/fragments/-1/content" and isinstance(v, str):
+                    if o in ("", "APPEND", "SET"):
+                        piece = append_text(v)
+                        if piece:
+                            out.append(piece)
+                elif p == "response/content" and isinstance(v, str) and o in ("", "APPEND"):
+                    out.append((RESPONSE, v))
+                return out
+            if "v" in data and not p and not data.get("o"):
+                if isinstance(v, str):
+                    piece = append_text(v)
+                    if piece:
+                        out.append(piece)
+                elif isinstance(v, list):
+                    for sub in v:
+                        if not isinstance(sub, dict):
+                            continue
+                        sub_p = sub.get("p")
+                        sub_v = sub.get("v")
+                        if sub_p == "content" and isinstance(sub_v, str):
+                            piece = append_text(sub_v)
+                            if piece:
+                                out.append(piece)
+                        elif sub_p == "fragments" and isinstance(sub_v, list):
+                            piece = apply_fragments(sub_v)
+                            if piece:
+                                out.append(piece)
+            return out
+
+        for raw_line in lines:
+            if isinstance(raw_line, bytes):
+                raw_line = raw_line.decode("utf-8", "replace")
+            line = raw_line.rstrip("\r\n")
+            if not line:
+                event = ""
+                continue
+            if line.startswith(":"):
+                continue
+            if line.startswith("event:"):
+                event = line[6:].strip()
+                continue
+            if line.startswith("data:"):
+                payload = line[5:].strip()
+            else:
+                payload = line.strip()
+            if not payload:
+                event = ""
+                continue
+            try:
+                data = json.loads(payload)
+            except (TypeError, ValueError):
+                event = ""
+                continue
+            event = ""
+            for piece in handle(data):
+                yield piece
+
+    def parse_sse_checked(lines, meta=None):
+        produced = False
+        for kind, text in parse_sse(lines, meta):
+            if text:
+                produced = True
+                yield kind, text
+        if not produced:
+            raise RuntimeError("DeepSeek returned an empty answer.")
+
+    original_base_headers = cls._base_headers
+
+    def base_headers(self):
+        headers = original_base_headers(self)
+        try:
+            headers.pop("x-app-version", None)
+            headers["x-client-version"] = "2.10.2"
+        except Exception:
+            pass
+        return headers
+
+    cls._base_headers = base_headers
+    ds_client._parse_sse = parse_sse_checked
+    cls._raynets_stream_fixed = True
+
+
 def session_cookies_too_big() -> bool:
     """True when the saved sign-in sends too many cookies to DeepSeek."""
     data = read_session()
@@ -641,7 +890,9 @@ def main() -> int:
         # server's own refresh when DeepSeek rejects a token.
         install_cookie_filter(ds_auth)
         ds_auth._headless_refresh = refresh_saved_session
+        from deepseek import client as ds_client
         from server.api import app
+        install_deepseek_fixes(ds_client, ds_auth)
     except Exception as error:
         print(f"Could not load the DeepSeek helper: {error}")
         print("Run the RaynETS DeepSeek setup file again to repair the installation.")

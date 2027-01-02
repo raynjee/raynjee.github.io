@@ -105,6 +105,11 @@ before each background refresh. If DeepSeek says the sign-in ended (code `40003`
 The next translation opens a browser window so you can sign in to chat.deepseek.com
 again, and the translation continues by itself after the sign-in.
 
+The launcher also reads the current DeepSeek web reply stream, including its fragment
+switches and text deltas, and it shows the reason when DeepSeek sends an error, busy, rate
+limit or account limit message inside a successful reply. Before, those replies came back
+as an empty answer.
+
 While the helper runs, it refreshes the saved DeepSeek sign-in from its saved browser
 profile in the background about one hour before the 6-hour limit, so you rarely need
 to sign in again. If the saved sign-in cannot be refreshed, the helper opens a browser
