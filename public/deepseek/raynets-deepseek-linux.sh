@@ -151,12 +151,22 @@ os.chdir(ROOT)
 HOST = "127.0.0.1"
 PORT = 8000
 # Bumped when the launcher changes so Settings can ask for a setup rerun.
-LAUNCHER_REVISION = 2
+LAUNCHER_REVISION = 3
 
 SESSION_FILE = ROOT / "session" / "session.json"
 PROFILE_DIR = Path(os.getenv("DEEPSEEK_PROFILE_DIR", ROOT / "session" / "profile"))
 CHAT_URL = "https://chat.deepseek.com/"
 LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled"]
+# DeepSeek's firewall blocks Playwright's default "HeadlessChrome" user agent,
+# so headless sign-in refresh presents a normal desktop Chrome user agent.
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/158.0.0.0 Safari/537.36"
+)
+# A sign-in with more cookies than this makes the Cookie header too large for
+# DeepSeek's edge. Old sessions are captured again with only DeepSeek cookies.
+COOKIE_COUNT_LIMIT = 20
+COOKIE_HEADER_LIMIT = 3000
 # Deepseek-API trusts a saved sign-in for 6 hours. Refresh it from the saved
 # browser profile after 5 hours, while the helper runs, so translations rarely
 # need a new sign-in.
@@ -299,6 +309,72 @@ def _read_page_token(page):
         raise
 
 
+def deepseek_cookies(context):
+    """Keep only cookies for deepseek.com from the browser profile.
+
+    The profile collects cookies for every sign-in site (Google, the human
+    check, ...). Sending all of them in the Cookie header makes DeepSeek's
+    edge reject each request with 400 "Request Header Or Cookie Too Large",
+    which the helper reports as a plain 500.
+    """
+    cookies = {}
+    for cookie in context.cookies():
+        domain = (cookie.get("domain") or "").lower()
+        name = cookie.get("name")
+        if name and "deepseek.com" in domain:
+            cookies[name] = cookie.get("value", "")
+    return cookies
+
+
+def browser_user_agent():
+    """A real desktop Chrome user agent for the headless sign-in refresh."""
+    saved = read_session() or {}
+    saved_ua = saved.get("user_agent")
+    if (
+        isinstance(saved_ua, str)
+        and "Chrome/" in saved_ua
+        and "Headless" not in saved_ua
+    ):
+        return saved_ua
+    return DEFAULT_USER_AGENT
+
+
+def install_cookie_filter(ds_auth):
+    """Use DeepSeek-only cookies when an interactive sign-in saves a session."""
+    original = getattr(ds_auth, "_capture_from_context", None)
+    if original is None or getattr(original, "_raynets_filtered", False):
+        return
+
+    def capture_filtered(context, page):
+        session = original(context, page)
+        if session is None:
+            return None
+        cookies = deepseek_cookies(context)
+        if not cookies:
+            cookies = session.cookies
+        return ds_auth.Session(
+            token=session.token,
+            cookies=cookies,
+            user_agent=session.user_agent,
+            captured_at=session.captured_at,
+        )
+
+    capture_filtered._raynets_filtered = True
+    ds_auth._capture_from_context = capture_filtered
+
+
+def session_cookies_too_big() -> bool:
+    """True when the saved sign-in sends too many cookies to DeepSeek."""
+    data = read_session()
+    if data is None:
+        return False
+    cookies = data.get("cookies")
+    if not isinstance(cookies, dict):
+        return False
+    total = sum(len(str(key)) + len(str(value)) + 2 for key, value in cookies.items())
+    return len(cookies) > COOKIE_COUNT_LIMIT or total > COOKIE_HEADER_LIMIT
+
+
 def refresh_saved_session(profile_dir=None, timeout=SESSION_REFRESH_TIMEOUT):
     """Capture a DeepSeek token from the saved browser profile with no window.
 
@@ -315,6 +391,7 @@ def refresh_saved_session(profile_dir=None, timeout=SESSION_REFRESH_TIMEOUT):
             print(f"[raynets] Could not load the browser sign-in refresh: {error}")
             return None
         target = PROFILE_DIR if profile_dir is None else Path(profile_dir)
+        user_agent = browser_user_agent()
         try:
             target.mkdir(parents=True, exist_ok=True)
             with sync_playwright() as playwright:
@@ -324,10 +401,14 @@ def refresh_saved_session(profile_dir=None, timeout=SESSION_REFRESH_TIMEOUT):
                         headless=True,
                         channel="chrome",
                         args=LAUNCH_ARGS,
+                        user_agent=user_agent,
                     )
                 except Exception:
                     context = playwright.chromium.launch_persistent_context(
-                        str(target), headless=True, args=LAUNCH_ARGS,
+                        str(target),
+                        headless=True,
+                        args=LAUNCH_ARGS,
+                        user_agent=user_agent,
                     )
                 try:
                     page = context.pages[0] if context.pages else context.new_page()
@@ -355,7 +436,7 @@ def refresh_saved_session(profile_dir=None, timeout=SESSION_REFRESH_TIMEOUT):
                     if not token:
                         print("[raynets] Sign-in refresh found no saved DeepSeek token.")
                         return None
-                    cookies = {c["name"]: c["value"] for c in context.cookies()}
+                    cookies = deepseek_cookies(context)
                     if not cookies:
                         print("[raynets] Sign-in refresh found no saved DeepSeek cookies.")
                         return None
@@ -444,12 +525,20 @@ def main() -> int:
         from deepseek import auth as ds_auth
         # Use the patient refresh for every sign-in refresh, including the
         # server's own refresh when DeepSeek rejects a token.
+        install_cookie_filter(ds_auth)
         ds_auth._headless_refresh = refresh_saved_session
         from server.api import app
     except Exception as error:
         print(f"Could not load the DeepSeek helper: {error}")
         print("Run the RaynETS DeepSeek setup file again to repair the installation.")
         return 1
+
+    if session_cookies_too_big():
+        print(
+            "[raynets] Saved sign-in has too many browser cookies. "
+            "Trimming them to DeepSeek cookies."
+        )
+        refresh_saved_session()
 
     wrapped = CORSMiddleware(
         StatusMiddleware(app),

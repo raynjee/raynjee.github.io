@@ -559,7 +559,13 @@ export class TranslationManager {
           status === 429 ||
           status >= 500;
         if (!retryable || attempt >= MAX_ATTEMPTS) return { text: null, stop: false };
-        const suggested = apiErr.retryAfterMs ?? (status === 429 ? 5_000 : 1_200 * attempt);
+        const suggested =
+          apiErr.retryAfterMs ??
+          (status === 429
+            ? 5_000
+            : this.providerId === "deepseek" && status >= 500
+              ? 3_000 * attempt
+              : 1_200 * attempt);
         await sleep(Math.min(Math.max(suggested, 500), 30_000));
         if (this.stopRequested) return { text: null, stop: true };
       }
@@ -821,7 +827,11 @@ export class TranslationManager {
         if (attempt < MAX_ATTEMPTS) {
           // Per-minute rate limits are recoverable: wait for the advised delay
           // (or a short backoff) and try the same section again.
-          const suggested = apiErr.retryAfterMs ?? (lastStatus === 429 ? 5_000 : 1_200 * attempt);
+          const backoff =
+            this.providerId === "deepseek" && lastStatus >= 500
+              ? 3_000 * attempt
+              : 1_200 * attempt;
+          const suggested = apiErr.retryAfterMs ?? (lastStatus === 429 ? 5_000 : backoff);
           const delay = Math.min(Math.max(suggested, 500), 30_000);
           await sleep(delay);
           continue;
@@ -840,8 +850,14 @@ export class TranslationManager {
       return { rows, provider: null, failed: true, stopped: true, error: "Stopped." };
     }
 
-    // 3. Still failing. Split a multi-paragraph chunk and try each half.
-    if (paragraphs.length > 1) {
+    // 3. Still failing. Split a multi-paragraph chunk only when the failure
+    // depends on the text (cut-off answer, source left behind, or a timeout).
+    // Server and sign-in errors fail the same way for every piece, so do not
+    // turn them into many failing requests.
+    if (
+      paragraphs.length > 1 &&
+      (lastStatus === 413 || lastStatus === 422 || lastStatus === 408)
+    ) {
       const mid = Math.ceil(paragraphs.length / 2);
       const left = await this.translateParagraphs(
         paragraphs.slice(0, mid),

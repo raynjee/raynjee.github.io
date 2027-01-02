@@ -109,6 +109,72 @@ function parseRetryAfter(res: Response): number | undefined {
   return undefined;
 }
 
+/**
+ * Build a clear message for a DeepSeek helper HTTP 500. The helper puts the
+ * real reason in error.message (for example "DeepSeek request failed: ..."
+ * or "Failed to initialise DeepSeek session: ..."). Show that reason so a
+ * problem is not hidden behind a generic message.
+ */
+function deepseekHelperError(apiMessage: string): { message: string; fatal: boolean } {
+  const detail = apiMessage
+    .replace(/^DeepSeek request failed:\s*/i, "")
+    .replace(/^Failed to initialise DeepSeek session:\s*/i, "")
+    .trim();
+  const lower = detail.toLowerCase();
+  if (
+    /too large|request header|cookie/i.test(lower) ||
+    (/400 bad request/.test(lower) && /chat_session\/create/.test(lower))
+  ) {
+    return {
+      message:
+        "The DeepSeek helper sent too much saved browser data. Download and run the DeepSeek setup file again to update the helper, then try again.",
+      fatal: true,
+    };
+  }
+  if (/suspended|abuse/i.test(lower)) {
+    return {
+      message: `DeepSeek blocked this account: ${detail.slice(0, 120)}`,
+      fatal: true,
+    };
+  }
+  if (/authorization failed|invalid token|unauthori[sz]ed|\b401\b/.test(lower)) {
+    return {
+      message:
+        "DeepSeek rejected the saved sign-in. Download and run the DeepSeek setup file again, sign in to chat.deepseek.com in the browser window, then try again.",
+      fatal: true,
+    };
+  }
+  if (/login timed out|no token captured|no deepseek session/.test(lower)) {
+    return {
+      message:
+        "DeepSeek needs a sign-in. Download and run the DeepSeek setup file again and sign in to chat.deepseek.com in the browser window, then try again.",
+      fatal: true,
+    };
+  }
+  if (/too many requests|rate.?limit|\b429\b/.test(lower)) {
+    return {
+      message: "DeepSeek's website is rate limiting the helper. The studio will wait and try again.",
+      fatal: false,
+    };
+  }
+  if (
+    /server error '5\d\d'|service unavailable|bad gateway|gateway timeout|\b50[0234]\b/.test(
+      lower,
+    )
+  ) {
+    return {
+      message: "DeepSeek's website did not answer cleanly. The studio will try again shortly.",
+      fatal: false,
+    };
+  }
+  return {
+    message: detail
+      ? `The DeepSeek helper reported an error: ${detail.slice(0, 130)}`
+      : "The DeepSeek local server had a problem. The studio will try again shortly.",
+    fatal: false,
+  };
+}
+
 function describeHttpError(
   id: OpenAICompatId,
   status: number,
@@ -151,11 +217,8 @@ function describeHttpError(
       };
     }
     if (status >= 500) {
-      return {
-        message: "The DeepSeek local server had a problem. The studio will try again shortly.",
-        fatal: false,
-        retryWithNextKey: false,
-      };
+      const described = deepseekHelperError(apiMessage);
+      return { ...described, retryWithNextKey: false };
     }
     return {
       message: `DeepSeek error ${status}: ${apiMessage.slice(0, 180)}`,

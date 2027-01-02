@@ -94,7 +94,10 @@ The setup also adds a starter and turns on start at sign-in: `RaynETS DeepSeek H
 the Start menu (Windows, also `%LOCALAPPDATA%\RaynETS\DeepSeek Helper.bat`) or the app list
 (Linux, also `~/.local/share/raynets/start-helper.sh` when `XDG_DATA_HOME` is not set).
 Run the setup file again to update the helper; your sign-in and Python environment are
-kept, and a running helper is stopped and started again with the new code.
+kept, and a running helper is stopped and started again with the new code. The launcher
+sends only DeepSeek cookies from the saved browser profile, so the request header stays
+small. A saved sign-in with too many cookies is captured again from the profile when the
+helper starts.
 
 While the helper runs, it refreshes the saved DeepSeek sign-in from its saved browser
 profile in the background about one hour before the 6-hour limit, so you rarely need
