@@ -68,6 +68,8 @@ interface TranslationProgress {
   chapterTotal: number;
   paragraphDone: number;
   paragraphTotal: number;
+  /** True while the proofreading pass runs after the chapter translation. */
+  reviewing?: boolean;
 }
 
 const RATING_OPTIONS: Array<{ value: ContentRating; label: string; description: string }> = [
@@ -531,6 +533,7 @@ export default function FullBookTranslator() {
           chapterTotal: chapters.length,
           paragraphDone: 0,
           paragraphTotal: chapterParagraphs,
+          reviewing: false,
         });
 
         const result = await manager.translateChapter({
@@ -544,6 +547,7 @@ export default function FullBookTranslator() {
               chapterTotal: chapters.length,
               paragraphDone: Math.min(next.done, chapterParagraphs),
               paragraphTotal: chapterParagraphs,
+              reviewing: next.stage === "reviewing",
             });
           },
           onPartialRows: (rows) => {
@@ -572,6 +576,7 @@ export default function FullBookTranslator() {
           chapterTotal: chapters.length,
           paragraphDone: chapterParagraphs,
           paragraphTotal: current?.paragraphTotal ?? chapterParagraphs,
+          reviewing: false,
         }));
 
         if (result.failed) {
@@ -739,7 +744,9 @@ export default function FullBookTranslator() {
   const statusLabel = busy
     ? paused
       ? "Paused"
-      : "Translating"
+      : progress?.reviewing
+        ? "Proofreading"
+        : "Translating"
     : allComplete
       ? "Complete"
       : startedAny
@@ -935,7 +942,7 @@ export default function FullBookTranslator() {
                 <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
                   <span>
                     {busy && progress
-                      ? `Chapter ${progress.chapterNumber} of ${progress.chapterTotal} · ${progress.paragraphDone} of ${progress.paragraphTotal} paragraphs${
+                      ? `${progress.reviewing ? "Proofreading" : "Translating"} chapter ${progress.chapterNumber} of ${progress.chapterTotal} · ${progress.paragraphDone} of ${progress.paragraphTotal} paragraphs${
                           progress.paragraphTotal > 0
                             ? ` (${Math.round((progress.paragraphDone / progress.paragraphTotal) * 100)}%)`
                             : ""

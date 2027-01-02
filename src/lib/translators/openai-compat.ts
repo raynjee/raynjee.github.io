@@ -44,13 +44,19 @@ class ChatApiError extends Error {
   status?: number;
   retryAfterMs?: number;
   fatal?: boolean;
+  constructor(message: string) {
+    super(message);
+    this.name = "ChatApiError";
+  }
 }
 
 function fail(
   message: string,
   options: { status?: number; retryAfterMs?: number; fatal?: boolean } = {},
 ): ChatApiError {
-  const error = new Error(message) as ChatApiError;
+  // Use the class itself so `instanceof ChatApiError` in callOpenAIRaw works
+  // and HTTP errors are not mistaken for network failures.
+  const error = new ChatApiError(message);
   error.status = options.status;
   error.retryAfterMs = options.retryAfterMs;
   error.fatal = options.fatal;
@@ -63,7 +69,7 @@ function networkErrorMessage(id: OpenAICompatId): string {
     return "Could not reach the NVIDIA relay. Check your internet connection and try again.";
   }
   if (id === "deepseek") {
-    return "Could not reach the DeepSeek helper at 127.0.0.1:8000. Start RaynETS DeepSeek Helper from the Start menu or app list, then try again.";
+    return "Could not reach the DeepSeek helper at 127.0.0.1:8000. Make sure the helper is running, and allow local network access for this site in your browser, then try again.";
   }
   return `Could not reach ${meta.name}. Check your internet connection and try again.`;
 }

@@ -12,6 +12,10 @@ Based on the original [RaynETS](https://github.com/raynjee/raynjee.github.io) pr
 
 - **Full-book translation** — translate every chapter in one controlled run, with pause,
   resume, retry, chapter status, and EPUB export.
+- **Proofreading pass** — after a chapter is translated, the same engine reads the English
+  again and fixes confusing, awkward, or unclear passages so they make sense. It keeps the
+  meaning, names, numbers, and glossary terms, and returns unchanged text when a paragraph
+  is already clear. If a proofreading request fails, the chapter keeps its translation.
 - **Reader & editor** — read the original and translation side by side, edit paragraphs,
   retranslate single lines, compare versions, and listen with browser text-to-speech.
 - **Glossary & tags** — extract names, places, slang, and difficult terms with
@@ -99,6 +103,10 @@ window on the next translation and the request continues after the sign-in.
 
 When the helper is not running, translation requests wait for it and continue by itself
 when it answers. A notice at the top of the studio shows the wait and the start steps.
+If the helper is running but the browser blocks local network access for the site, the
+notice has a **Check connection** button. Press it and allow local network access in the
+browser's site settings next to the address bar. Settings → DeepSeek gives the same
+check and says when the helper answers but the browser hides its reply.
 
 **Settings → DeepSeek** shows live helper status: running, signed in, or not running. It
 also tells you when an older helper install needs the setup file again. It has **Check

@@ -17,11 +17,13 @@ export interface DeepSeekHelperStatus {
 }
 
 /** Ask the launcher's status endpoint whether the helper is up and signed in. */
-export async function fetchDeepSeekHelperStatus(): Promise<DeepSeekHelperStatus> {
+export async function fetchDeepSeekHelperStatus(
+  timeoutMs = 3_000,
+): Promise<DeepSeekHelperStatus> {
   try {
     const res = await fetch(`${DEEPSEEK_HELPER_URL}/raynets/status`, {
       cache: "no-store",
-      signal: AbortSignal.timeout(3_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) {
       return { running: false, signedIn: false, sessionFresh: false, launcherRevision: 0, version: "" };
@@ -42,6 +44,37 @@ export async function fetchDeepSeekHelperStatus(): Promise<DeepSeekHelperStatus>
     };
   } catch {
     return { running: false, signedIn: false, sessionFresh: false, launcherRevision: 0, version: "" };
+  }
+}
+
+export interface DeepSeekProbeResult {
+  /** True when the helper answered the studio with readable status data. */
+  reachable: boolean;
+  /** True when the helper answered, but the browser hid the reply. */
+  replyBlocked: boolean;
+  status: DeepSeekHelperStatus;
+}
+
+/**
+ * Check whether the helper can be used from this page. A normal request asks
+ * for the status. When that fails, a no-CORS request checks whether the helper
+ * answered anyway: a running helper that the browser hides from this page
+ * (blocked local network access, or an origin the helper does not allow)
+ * still answers an opaque no-CORS request. Use a long timeout when a click
+ * calls this, so the user has time to answer a browser permission prompt.
+ */
+export async function probeDeepSeekHelper(timeoutMs = 3_000): Promise<DeepSeekProbeResult> {
+  const status = await fetchDeepSeekHelperStatus(timeoutMs);
+  if (status.running) return { reachable: true, replyBlocked: false, status };
+  try {
+    await fetch(`${DEEPSEEK_HELPER_URL}/raynets/status`, {
+      mode: "no-cors",
+      cache: "no-store",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return { reachable: false, replyBlocked: true, status };
+  } catch {
+    return { reachable: false, replyBlocked: false, status };
   }
 }
 

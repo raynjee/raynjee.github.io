@@ -1,6 +1,6 @@
-// Shared translation prompts and the numbered-paragraph parser.
-// Every provider receives the same instructions and returns the same shape,
-// so switching engines never changes how chapters are assembled.
+// Shared translation and proofreading prompts and the numbered-paragraph
+// parser. Every provider receives the same instructions and returns the same
+// shape, so switching engines never changes how chapters are assembled.
 
 import type { GlossaryEntry } from "../types";
 import { entryTags } from "../glossary";
@@ -15,6 +15,76 @@ export function buildTranslationPrompts(req: TranslateRequest): {
     system: buildSystemPrompt(req, glossaryBlock),
     user: buildUserPrompt(req, !!glossaryBlock),
   };
+}
+
+export interface ReviewRequest {
+  /** Translated English paragraphs to proofread. */
+  paragraphs: string[];
+  /** Matching source paragraphs, used to pick glossary terms to enforce. */
+  sourceParagraphs: string[];
+  source: TranslateRequest["source"];
+  quality?: TranslateRequest["quality"];
+  contextHint?: string;
+  glossary?: GlossaryEntry[];
+}
+
+/**
+ * Proofreading pass after translation. The engine revises awkward or confusing
+ * English so each paragraph makes sense, while keeping the meaning, events,
+ * tone, and every mandatory glossary term.
+ */
+export function buildReviewPrompts(req: ReviewRequest): {
+  system: string;
+  user: string;
+} {
+  const glossaryBlock = buildGlossaryBlock(req.glossary, req.sourceParagraphs, req.contextHint);
+  return {
+    system: buildReviewSystemPrompt(req, glossaryBlock),
+    user: buildReviewUserPrompt(req, !!glossaryBlock),
+  };
+}
+
+function buildReviewSystemPrompt(req: ReviewRequest, glossaryBlock: string | null): string {
+  const source = sourceLabel(req.source);
+  const isCjkSource =
+    req.source === "zh" || req.source === "ja" || req.source === "ko" || req.source === "auto";
+  const base = [
+    "You are a careful English proofreader and line editor for a translated novel.",
+    `You receive numbered English paragraphs translated from ${source}.`,
+    isCjkSource
+      ? "CRITICAL: Output ONLY English text. Do not leave Chinese, Japanese, or Korean characters in the revised text. Romanize every name and phrase."
+      : "CRITICAL: Output ONLY natural English text.",
+    "Fix anything confusing, awkward, unclear, unnatural, or grammatically wrong so that every paragraph makes sense on its own and reads smoothly.",
+    "Keep the meaning, plot details, names, numbers, jokes, and tone. Keep the author's choices. Do not add or remove events. Do not summarize, shorten, censor, or explain.",
+    "If a paragraph is already clear and natural, return it unchanged. Do not rewrite only for style.",
+    "Keep the same paragraph count and order. Do not merge or split paragraphs.",
+    "Do NOT add commentary, explanations, or translator's notes.",
+    `Quality preference: ${req.quality ?? "balanced"}.`,
+    'Output each revised paragraph prefixed with its index in square brackets, for example "[1] Revised text".',
+    "Start each paragraph on a new line. Each numbered paragraph may be several sentences long — keep all of it.",
+  ];
+  // Keep the glossary last so it is the final, strongest instruction.
+  return glossaryBlock ? `${base.join(" ")}\n\n${glossaryBlock}` : base.join(" ");
+}
+
+function buildReviewUserPrompt(req: ReviewRequest, hasGlossary: boolean): string {
+  const header = req.contextHint ? `Context: ${req.contextHint}\n\n` : "";
+  const lines = req.paragraphs.map((p, i) => `[${i + 1}] ${p}`).join("\n");
+  return [
+    header,
+    "Proofread and revise each numbered English paragraph below. Make confusing or unclear parts make sense.",
+    'IMPORTANT: Start EVERY revised paragraph with "[N]" where N is its paragraph number.',
+    'Example: "[1] This is the first revised paragraph."',
+    "Do NOT wrap the output in markdown code fences. Do NOT add commentary.",
+    "",
+    lines,
+    ...(hasGlossary
+      ? [
+          "",
+          "REMINDER: The book glossary is mandatory. Use its exact English translation for every listed term.",
+        ]
+      : []),
+  ].join("\n");
 }
 
 function buildSystemPrompt(req: TranslateRequest, glossaryBlock: string | null): string {

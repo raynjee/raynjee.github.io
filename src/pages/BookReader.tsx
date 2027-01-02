@@ -128,7 +128,7 @@ export default function BookReader() {
   // user navigates to a different chapter (stale red strips are worse than
   // not having the banner at all).
   const [translateError, setTranslateError] = useState<{ chapterId: string; message: string } | null>(null);
-  const [progress, setProgress] = useState<{ done: number; total: number; provider: any } | null>(null);
+  const [progress, setProgress] = useState<{ done: number; total: number; provider: any; stage?: "translating" | "reviewing" } | null>(null);
   const managerRef = useRef<TranslationManager | null>(null);
   const stopRef = useRef(false);
   // Auto-advance: when on, completing a chapter automatically starts
@@ -613,7 +613,7 @@ export default function BookReader() {
     try {
       setBusy(true);
       setPaused(false);
-      setProgress({ done: 0, total: ch.paragraphs.length, provider: null });
+      setProgress({ done: 0, total: ch.paragraphs.length, provider: null, stage: "translating" });
       const mgr = makeManager();
       managerRef.current = mgr;
       (window as unknown as { __translationManager?: TranslationManager | null }).__translationManager = mgr;
@@ -622,7 +622,7 @@ export default function BookReader() {
         paragraphs: ch.paragraphs,
         contextHint: `Chapter: ${ch.title}. From ${book.title}.${buildBookMetaHint(book)}`,
         glossary: latestGlossary.length ? latestGlossary : undefined,
-        onProgress: (p) => setProgress({ done: p.done, total: p.total, provider: p.provider }),
+        onProgress: (p) => setProgress({ done: p.done, total: p.total, provider: p.provider, stage: p.stage }),
         onPartialRows: (partialRows) => {
           const partialTr: ChapterTranslation = {
             id: `${book.id}:${ch.id}`,
@@ -834,7 +834,7 @@ export default function BookReader() {
                 glossary: latestGlossary.length ? latestGlossary : undefined,
                 onProgress: (p) => {
                   if (!mountedRef.current) return;
-                  setProgress({ done: p.done, total: p.total, provider: p.provider });
+                  setProgress({ done: p.done, total: p.total, provider: p.provider, stage: p.stage });
                   setTranslations((m) => ({
                     ...m,
                     [c.id]: {
@@ -1147,7 +1147,7 @@ export default function BookReader() {
           </div>
           <div>
             <div className="text-xs text-muted-foreground">Status</div>
-            <div className="mt-0.5">{busy ? "Translating" : managerRef.current?.isPaused() ? "Paused" : "Ready"}</div>
+            <div className="mt-0.5">{busy ? (progress?.stage === "reviewing" ? "Proofreading" : "Translating") : managerRef.current?.isPaused() ? "Paused" : "Ready"}</div>
           </div>
         </div>
 
@@ -1155,7 +1155,7 @@ export default function BookReader() {
         {progress && (
           <div className="mt-4">
             <div className="text-sm text-muted-foreground">
-              Translating — {progress.done} / {progress.total} paragraphs
+              {progress.stage === "reviewing" ? "Proofreading" : "Translating"} — {progress.done} / {progress.total} paragraphs
             </div>
             <div className="mt-2 h-1 w-full bg-border overflow-hidden">
               <div

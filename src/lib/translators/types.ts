@@ -36,6 +36,7 @@ import {
 } from "./openai-compat";
 import { isDeepSeekWaitAbort } from "./deepseek-gate";
 import { recordEngineSpeed } from "./speed";
+import { buildReviewPrompts, parseNumberedResponse } from "./prompt";
 import { beginForegroundApiWork, endForegroundApiWork } from "../api-busy";
 
 export type { ModelOption } from "./catalog";
@@ -150,6 +151,8 @@ export interface ManagedProgress {
   total: number;
   provider: ProviderId | null;
   index: number;
+  /** "reviewing" while the proofreading pass runs after translation. */
+  stage?: "translating" | "reviewing";
 }
 
 const CHUNK_CHARS = 3_000;
@@ -391,12 +394,177 @@ export class TranslationManager {
       if (this.stopRequested) return stoppedResult();
     }
 
+    // 2. Proofread the finished translation so confusing or awkward passages
+    // make sense. A failed review never fails the chapter; the translated row
+    // stays as it was.
+    if (!failed && !this.stopRequested) {
+      const review = await this.reviewRows(rows, args);
+      if (review.stopped || this.stopRequested) return stoppedResult();
+    }
+
     return {
       rows,
       provider: failed && rows.every((r) => !r.trim()) ? null : this.providerId,
       failed,
       error: lastError,
     };
+  }
+
+  /**
+   * Proofread the translated rows in place, one text-sized group at a time.
+   * Any failed or suspicious reply leaves the translated rows as they were,
+   * so proofreading only improves the result and never loses text.
+   */
+  private async reviewRows(
+    rows: string[],
+    args: TranslateChapterArgs,
+  ): Promise<{ stopped: boolean }> {
+    const cfg = this.cfg();
+    if (!cfg || !this.client.hasKey(cfg)) return { stopped: false };
+    const indices: number[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      if (isSkippableParagraph(args.paragraphs[i])) continue;
+      const text = rows[i]?.trim() ?? "";
+      if (!text) continue;
+      // Rows that stayed in the source language are not translated text.
+      if (normalizeForComparison(text) === normalizeForComparison(args.paragraphs[i])) continue;
+      indices.push(i);
+    }
+    if (indices.length === 0) return { stopped: false };
+
+    // Use the same character budget as translation so prompts stay small.
+    const groups: number[][] = [];
+    let group: number[] = [];
+    let groupChars = 0;
+    for (const index of indices) {
+      const len = rows[index].length;
+      if (group.length > 0 && groupChars + len > CHUNK_CHARS) {
+        groups.push(group);
+        group = [];
+        groupChars = 0;
+      }
+      group.push(index);
+      groupChars += len;
+    }
+    if (group.length > 0) groups.push(group);
+
+    let reviewed = 0;
+    args.onProgress?.({
+      done: 0,
+      total: indices.length,
+      provider: this.providerId,
+      index: indices[0],
+      stage: "reviewing",
+    });
+    for (const ids of groups) {
+      if (this.stopRequested) return { stopped: true };
+      if (this.pauseRequested) {
+        await waitForResume(() => this.pauseRequested, () => args.checkPause?.());
+      }
+      if (this.stopRequested) return { stopped: true };
+      if (args.checkPause) await args.checkPause();
+      if (this.stopRequested) return { stopped: true };
+      if (this.isBlocked()) break;
+
+      const sourceParagraphs = ids.map((i) => args.paragraphs[i]);
+      const englishParagraphs = ids.map((i) => rows[i]);
+      const { system, user } = buildReviewPrompts({
+        paragraphs: englishParagraphs,
+        sourceParagraphs,
+        source: resolveSourceLanguage(this.opts.source, sourceParagraphs),
+        quality: this.opts.quality,
+        contextHint: args.contextHint,
+        glossary: args.glossary,
+      });
+      const reply = await this.callReview(cfg, system, user);
+      if (this.stopRequested) return { stopped: true };
+      if (reply.stop) break;
+      if (reply.text) {
+        const revisedRows = parseNumberedResponse(reply.text, englishParagraphs);
+        for (let k = 0; k < ids.length; k++) {
+          const index = ids[k];
+          const revised = revisedRows[k]?.trim() ?? "";
+          if (!isUsableRevision(sourceParagraphs[k], rows[index], revised)) continue;
+          rows[index] = revised;
+          try {
+            const key = await TranslationMemory.cacheKey(
+              args.paragraphs[index],
+              this.opts.target,
+              this.opts.quality,
+              this.providerId,
+              args.glossary,
+            );
+            await this.mem.put(key, revised, this.providerId);
+          } catch {
+            // Cache failures never block the reviewed text.
+          }
+        }
+      }
+      reviewed += ids.length;
+      args.onProgress?.({
+        done: reviewed,
+        total: indices.length,
+        provider: this.providerId,
+        index: ids[0],
+        stage: "reviewing",
+      });
+      args.onPartialRows?.([...rows]);
+    }
+    return { stopped: false };
+  }
+
+  /** One proofreading request with retries. Never blocks the translation. */
+  private async callReview(
+    cfg: ProviderConfig,
+    system: string,
+    user: string,
+  ): Promise<{ text: string | null; stop: boolean }> {
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      if (this.stopRequested) return { text: null, stop: true };
+      if (this.pauseRequested) {
+        await waitForResume(() => this.pauseRequested, () => undefined);
+      }
+      if (this.stopRequested) return { text: null, stop: true };
+      try {
+        const text = await this.client.callRaw(cfg, {
+          system,
+          user,
+          temperature: 0.2,
+          maxOutputTokens: 8192,
+          signal: this.waitAbort.signal,
+          waitForHelper: true,
+        });
+        const trimmed = text.trim();
+        return { text: trimmed || null, stop: false };
+      } catch (err) {
+        if (isDeepSeekWaitAbort(err)) {
+          if (this.stopRequested) return { text: null, stop: true };
+          if (this.pauseRequested) {
+            await waitForResume(() => this.pauseRequested, () => undefined);
+          }
+          attempt--;
+          continue;
+        }
+        const apiErr = err as ProviderError;
+        const status = apiErr.status ?? 0;
+        this.status.message = describeError(err);
+        // A rejected request (bad key, missing sign-in, wrong model) fails
+        // again for every group, so stop reviewing this chapter.
+        if (apiErr.fatal) return { text: null, stop: true };
+        const retryable =
+          status === 0 ||
+          status === 408 ||
+          status === 413 ||
+          status === 422 ||
+          status === 429 ||
+          status >= 500;
+        if (!retryable || attempt >= MAX_ATTEMPTS) return { text: null, stop: false };
+        const suggested = apiErr.retryAfterMs ?? (status === 429 ? 5_000 : 1_200 * attempt);
+        await sleep(Math.min(Math.max(suggested, 500), 30_000));
+        if (this.stopRequested) return { text: null, stop: true };
+      }
+    }
+    return { text: null, stop: false };
   }
 
   /** Translate a list of paragraphs. Splits a failed chunk to salvage text. */
@@ -790,6 +958,17 @@ function isUsableTranslation(source: string, translated: string | undefined): tr
 
 function normalizeForComparison(text: string): string {
   return text.replace(/\s+/g, " ").trim();
+}
+
+function isUsableRevision(source: string, original: string, revised: string): boolean {
+  if (!isUsableTranslation(source, revised)) return false;
+  const before = normalizeForComparison(original).length;
+  const after = normalizeForComparison(revised).length;
+  if (before === 0) return false;
+  // A proofread edit keeps the text mostly intact. Reject a reply that drops
+  // most of the paragraph or pads it heavily, so a bad answer never replaces
+  // a good translation.
+  return after >= before * 0.5 && after <= before * 2.5;
 }
 
 function looksLikeSsePayload(text: string): boolean {

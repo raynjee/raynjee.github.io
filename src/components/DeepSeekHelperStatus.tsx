@@ -8,6 +8,7 @@ import {
   DEEPSEEK_HELPER_LAUNCHER_REVISION,
   fetchDeepSeekHelperStatus,
   fetchLatestDeepSeekVersion,
+  probeDeepSeekHelper,
   type DeepSeekHelperStatus,
 } from "@/lib/translators/deepseek-helper";
 import { toast } from "sonner";
@@ -25,14 +26,26 @@ export function DeepSeekHelperStatusPanel() {
 
   const refresh = useCallback(async (announce: boolean) => {
     if (announce) setChecking(true);
-    const next = await fetchDeepSeekHelperStatus();
+    // A click gives the browser a user gesture, and the long timeout leaves
+    // time to answer a local network access or CORS permission prompt.
+    const probe = await probeDeepSeekHelper(announce ? 90_000 : 3_000);
+    const next = probe.status;
     if (!mountedRef.current) return;
     setStatus(next);
     if (announce) {
       setChecking(false);
-      if (!next.running) toast.error("The DeepSeek helper is not running.");
-      else if (next.signedIn) toast.success("Helper is running and signed in.");
-      else toast.message("Helper is running. Sign-in is not finished yet.");
+      if (next.running) {
+        if (next.signedIn) toast.success("Helper is running and signed in.");
+        else toast.message("Helper is running. Sign-in is not finished yet.");
+      } else if (probe.replyBlocked) {
+        toast.error(
+          "The helper is running, but this site is not allowed to use it. Open https://raynjee.github.io/ in your browser, or run the DeepSeek setup file again.",
+        );
+      } else {
+        toast.error(
+          "The helper did not answer. If it is running, allow local network access for this site in your browser, then check again.",
+        );
+      }
     }
   }, []);
 
@@ -65,9 +78,13 @@ export function DeepSeekHelperStatusPanel() {
       if (!mountedRef.current) return;
       setStatus(current);
       if (!current.running) {
+        const probe = await probeDeepSeekHelper(90_000);
+        if (!mountedRef.current) return;
         setUpdate({
           kind: "error",
-          message: "Start the helper first so the studio can read its version, then check again.",
+          message: probe.replyBlocked
+            ? "The helper is running, but this site is not allowed to use it. Open https://raynjee.github.io/ in your browser, or run the DeepSeek setup file again."
+            : "Start the helper first so the studio can read its version. If it is already running, allow local network access for this site in your browser, then check again.",
         });
         return;
       }
@@ -151,7 +168,7 @@ export function DeepSeekHelperStatusPanel() {
                       : "The helper runs in the background and keeps your DeepSeek sign-in fresh. It also starts when you sign in to your computer."
                   : running
                     ? "The helper opens a browser window to sign in to chat.deepseek.com when you start translating. Sign in there once, then translation continues."
-                    : "Run the setup file again, or open RaynETS DeepSeek Helper from the Start menu (Windows) or app list (Linux)."}
+                    : "Could not reach the helper at 127.0.0.1:8000. If the helper is already running, allow local network access for this site in your browser (site settings next to the address bar), then press Check again. Otherwise run the setup file again, or open RaynETS DeepSeek Helper from the Start menu (Windows) or app list (Linux)."}
             </p>
             {launcherOutdated && (
               <p
