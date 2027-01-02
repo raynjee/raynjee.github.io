@@ -99,6 +99,12 @@ sends only DeepSeek cookies from the saved browser profile, so the request heade
 small. A saved sign-in with too many cookies is captured again from the profile when the
 helper starts.
 
+The launcher asks DeepSeek whether the saved sign-in token still works when it starts and
+before each background refresh. If DeepSeek says the sign-in ended (code `40003`,
+`INVALID_TOKEN`), the helper removes the rejected token from the saved browser profile.
+The next translation opens a browser window so you can sign in to chat.deepseek.com
+again, and the translation continues by itself after the sign-in.
+
 While the helper runs, it refreshes the saved DeepSeek sign-in from its saved browser
 profile in the background about one hour before the 6-hour limit, so you rarely need
 to sign in again. If the saved sign-in cannot be refreshed, the helper opens a browser

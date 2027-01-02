@@ -137,10 +137,10 @@ function deepseekHelperError(apiMessage: string): { message: string; fatal: bool
       fatal: true,
     };
   }
-  if (/authorization failed|invalid token|unauthori[sz]ed|\b401\b/.test(lower)) {
+  if (/authorization failed|invalid[\s_-]?token|unauthori[sz]ed|\b401\b/.test(lower)) {
     return {
       message:
-        "DeepSeek rejected the saved sign-in. Download and run the DeepSeek setup file again, sign in to chat.deepseek.com in the browser window, then try again.",
+        "DeepSeek ended the saved sign-in. Start the translation again: the updated helper opens a browser window to sign in to chat.deepseek.com, and the translation continues by itself. If no window opens, download and run the DeepSeek setup file again.",
       fatal: true,
     };
   }

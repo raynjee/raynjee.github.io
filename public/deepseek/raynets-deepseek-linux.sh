@@ -151,11 +151,12 @@ os.chdir(ROOT)
 HOST = "127.0.0.1"
 PORT = 8000
 # Bumped when the launcher changes so Settings can ask for a setup rerun.
-LAUNCHER_REVISION = 3
+LAUNCHER_REVISION = 4
 
 SESSION_FILE = ROOT / "session" / "session.json"
 PROFILE_DIR = Path(os.getenv("DEEPSEEK_PROFILE_DIR", ROOT / "session" / "profile"))
 CHAT_URL = "https://chat.deepseek.com/"
+USERS_CURRENT_URL = "https://chat.deepseek.com/api/v0/users/current"
 LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled"]
 # DeepSeek's firewall blocks Playwright's default "HeadlessChrome" user agent,
 # so headless sign-in refresh presents a normal desktop Chrome user agent.
@@ -309,6 +310,70 @@ def _read_page_token(page):
         raise
 
 
+def clear_page_token(page):
+    """Remove a rejected token so the browser shows the DeepSeek sign-in page."""
+    try:
+        page.evaluate(
+            "() => { try { window.localStorage.removeItem('userToken'); } catch (e) {} }"
+        )
+    except Exception:
+        pass
+
+
+def token_status(token, user_agent="", cookies=None):
+    """Ask DeepSeek whether a saved sign-in token still works.
+
+    DeepSeek answers HTTP 200 with code 40003 and msg INVALID_TOKEN when the
+    web sign-in ended. That token can stay in the browser profile and be
+    captured again and again, so every request fails. Returns "valid" when
+    DeepSeek accepts the token, "invalid" when DeepSeek says the sign-in ended,
+    and "unknown" when DeepSeek cannot be reached or answers something else.
+    """
+    if not token:
+        return "invalid"
+    headers = {
+        "authorization": f"Bearer {token}",
+        "accept": "*/*",
+        "user-agent": user_agent or DEFAULT_USER_AGENT,
+        "origin": "https://chat.deepseek.com",
+        "referer": CHAT_URL,
+        "x-app-version": "2.0.0",
+        "x-client-version": "2.0.0",
+        "x-client-platform": "web",
+        "x-client-locale": "en_US",
+        "x-client-bundle-id": "com.deepseek.chat",
+    }
+    try:
+        import httpx
+
+        response = httpx.get(
+            USERS_CURRENT_URL,
+            headers=headers,
+            cookies=cookies or {},
+            timeout=6.0,
+        )
+        if response.status_code in (401, 403):
+            return "invalid"
+        data = response.json()
+    except Exception:
+        return "unknown"
+    if not isinstance(data, dict):
+        return "unknown"
+    code = data.get("code")
+    message = str(data.get("msg") or "").lower()
+    if code in (0, "0"):
+        return "valid"
+    if (
+        code in (40002, 40003)
+        or "invalid_token" in message
+        or "invalid token" in message
+        or "authorization failed" in message
+        or "missing token" in message
+    ):
+        return "invalid"
+    return "unknown"
+
+
 def deepseek_cookies(context):
     """Keep only cookies for deepseek.com from the browser profile.
 
@@ -379,9 +444,12 @@ def refresh_saved_session(profile_dir=None, timeout=SESSION_REFRESH_TIMEOUT):
     """Capture a DeepSeek token from the saved browser profile with no window.
 
     Deepseek-API reads the token only once, right after opening chat.deepseek.com.
-    This waits until the page restores the saved token, then writes a fresh
-    captured_at so the server trusts the sign-in for another 6 hours. Returns
-    the new deepseek.auth.Session, or None when the profile is not signed in.
+    This waits until the page restores the saved token, asks DeepSeek whether
+    the token still works, and writes a fresh captured_at so the server trusts
+    the sign-in for another 6 hours. When DeepSeek says the sign-in ended, the
+    rejected token is removed from the profile so the next sign-in shows the
+    login page. Returns the new deepseek.auth.Session, or None when the profile
+    is not signed in.
     """
     with _refresh_lock:
         try:
@@ -416,7 +484,7 @@ def refresh_saved_session(profile_dir=None, timeout=SESSION_REFRESH_TIMEOUT):
                     try:
                         page.goto(
                             CHAT_URL,
-                            wait_until="commit",
+                            wait_until="domcontentloaded",
                             timeout=int(min(60.0, timeout) * 1000),
                         )
                     except Exception as error:
@@ -425,18 +493,48 @@ def refresh_saved_session(profile_dir=None, timeout=SESSION_REFRESH_TIMEOUT):
                             f"({type(error).__name__})."
                         )
                     token = None
+                    cookies = {}
+                    rejected = False
+                    reloaded = False
+                    last_checked = None
                     while time.time() < deadline:
                         try:
-                            token = _read_page_token(page)
+                            candidate = _read_page_token(page)
                         except Exception:
-                            token = None
-                        if token:
-                            break
+                            candidate = None
+                        if candidate and candidate != last_checked:
+                            last_checked = candidate
+                            cookies = deepseek_cookies(context)
+                            if token_status(candidate, user_agent, cookies) != "invalid":
+                                token = candidate
+                                break
+                            rejected = True
+                        if (
+                            rejected
+                            and not reloaded
+                            and time.time() > deadline - timeout * 0.5
+                        ):
+                            # The DeepSeek page may replace an expired token from
+                            # its cookies after it finishes loading. Reload once.
+                            reloaded = True
+                            last_checked = None
+                            try:
+                                page.reload(wait_until="domcontentloaded", timeout=30000)
+                            except Exception:
+                                pass
                         page.wait_for_timeout(1000)
                     if not token:
-                        print("[raynets] Sign-in refresh found no saved DeepSeek token.")
+                        if rejected:
+                            clear_page_token(page)
+                            print(
+                                "[raynets] The saved DeepSeek sign-in ended. "
+                                "Sign in again to continue."
+                            )
+                        else:
+                            print("[raynets] Sign-in refresh found no saved DeepSeek token.")
                         return None
-                    cookies = deepseek_cookies(context)
+                    if not cookies:
+                        cookies = deepseek_cookies(context)
                     if not cookies:
                         print("[raynets] Sign-in refresh found no saved DeepSeek cookies.")
                         return None
@@ -532,6 +630,26 @@ def main() -> int:
         print(f"Could not load the DeepSeek helper: {error}")
         print("Run the RaynETS DeepSeek setup file again to repair the installation.")
         return 1
+
+    saved = read_session()
+    saved_cookies = saved.get("cookies") if saved else None
+    if (
+        saved
+        and token_status(
+            saved.get("token", ""),
+            saved.get("user_agent", ""),
+            saved_cookies if isinstance(saved_cookies, dict) else None,
+        )
+        == "invalid"
+    ):
+        print(
+            "[raynets] The saved DeepSeek sign-in ended. "
+            "A browser window will open to sign in on the next translation."
+        )
+        try:
+            SESSION_FILE.unlink()
+        except OSError:
+            pass
 
     if session_cookies_too_big():
         print(
