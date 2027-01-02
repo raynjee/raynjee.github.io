@@ -139,7 +139,7 @@ function deepseekHelperError(apiMessage: string): { message: string; fatal: bool
   if (/limited this account|suspended|abuse|muted|banned|violation|under review/i.test(lower)) {
     const accountDetail = detail.replace(/^DeepSeek limited this account:\s*/i, "");
     return {
-      message: `DeepSeek limited this account: ${accountDetail.slice(0, 140)}`,
+      message: `DeepSeek limited this account: ${accountDetail.slice(0, 140)} To use a different account, run the DeepSeek setup file again and press Enter at the prompt.`,
       fatal: true,
     };
   }

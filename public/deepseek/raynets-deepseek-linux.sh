@@ -151,7 +151,7 @@ os.chdir(ROOT)
 HOST = "127.0.0.1"
 PORT = 8000
 # Bumped when the launcher changes so Settings can ask for a setup rerun.
-LAUNCHER_REVISION = 6
+LAUNCHER_REVISION = 7
 
 SESSION_FILE = ROOT / "session" / "session.json"
 PROFILE_DIR = Path(os.getenv("DEEPSEEK_PROFILE_DIR", ROOT / "session" / "profile"))
@@ -992,12 +992,33 @@ X-GNOME-Autostart-enabled=true
 RAYNETS_AUTOSTART
 
 cd "$APP_DIR" || die "Could not enter $APP_DIR."
-if [ ! -f "$APP_DIR/session/session.json" ]; then
+run_sign_in() {
   say "Opening DeepSeek sign-in. Sign in at chat.deepseek.com and pass the human check in the browser window."
   PYTHONUTF8=1 "$VENV_PY" -m deepseek.auth \
     || printf '\nSign-in was not finished. The helper opens the sign-in window again on the first request.\n'
+}
+if [ ! -f "$APP_DIR/session/session.json" ]; then
+  run_sign_in
 else
   say "Found a saved DeepSeek sign-in."
+  if [ -t 0 ]; then
+    printf 'Press Enter in the next 20 seconds to sign in again with a different DeepSeek account.\n'
+    printf 'If you press nothing, the saved sign-in is kept and the helper starts.\n'
+    SIGN_IN_ANSWER=""
+    if read -r -t 20 SIGN_IN_ANSWER; then
+      say "Clearing the saved DeepSeek sign-in to use a different account"
+      PROFILE_DIR="$APP_DIR/session/profile"
+      rm -rf "$PROFILE_DIR"
+      if [ -e "$PROFILE_DIR" ]; then
+        printf '\nCould not remove the old DeepSeek browser sign-in. Close any open DeepSeek sign-in window and run this file again.\n'
+      else
+        rm -f "$APP_DIR/session/session.json"
+        run_sign_in
+      fi
+    else
+      printf 'Keeping the saved DeepSeek sign-in.\n'
+    fi
+  fi
 fi
 
 say "Starting the DeepSeek helper in the background"

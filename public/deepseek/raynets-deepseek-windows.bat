@@ -167,7 +167,7 @@ os.chdir(ROOT)
 HOST = "127.0.0.1"
 PORT = 8000
 # Bumped when the launcher changes so Settings can ask for a setup rerun.
-LAUNCHER_REVISION = 6
+LAUNCHER_REVISION = 7
 
 SESSION_FILE = ROOT / "session" / "session.json"
 PROFILE_DIR = Path(os.getenv("DEEPSEEK_PROFILE_DIR", ROOT / "session" / "profile"))
@@ -999,16 +999,51 @@ if __name__ == "__main__":
 
     $env:PYTHONUTF8 = "1"
     $SessionFile = Join-Path $AppDir "session\session.json"
+    function Invoke-DeepSeekSignIn {
+        Say "Opening DeepSeek sign-in. Sign in at chat.deepseek.com and pass the human check in the browser window."
+        & $VenvPython -m deepseek.auth
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "Sign-in was not finished. The helper opens the sign-in window again on the first request." -ForegroundColor Yellow
+        }
+    }
     Push-Location -LiteralPath $AppDir
     try {
         if (-not (Test-Path -LiteralPath $SessionFile)) {
-            Say "Opening DeepSeek sign-in. Sign in at chat.deepseek.com and pass the human check in the browser window."
-            & $VenvPython -m deepseek.auth
-            if ($LASTEXITCODE -ne 0) {
-                Write-Host "Sign-in was not finished. The helper opens the sign-in window again on the first request." -ForegroundColor Yellow
-            }
+            Invoke-DeepSeekSignIn
         } else {
             Say "Found a saved DeepSeek sign-in."
+            Write-Host "Press Enter in the next 20 seconds to sign in again with a different DeepSeek account."
+            Write-Host "If you press nothing, the saved sign-in is kept and the helper starts."
+            $SignInAgain = $false
+            try {
+                if (-not [Console]::IsInputRedirected) {
+                    $Deadline = (Get-Date).AddSeconds(20)
+                    while ((Get-Date) -lt $Deadline) {
+                        if ([Console]::KeyAvailable) {
+                            $Key = [Console]::ReadKey($true)
+                            if ($Key.Key -eq [ConsoleKey]::Enter) { $SignInAgain = $true; break }
+                        }
+                        Start-Sleep -Milliseconds 100
+                    }
+                }
+            } catch { $SignInAgain = $false }
+            if ($SignInAgain) {
+                Say "Clearing the saved DeepSeek sign-in to use a different account"
+                $ProfileDir = Join-Path $AppDir "session\profile"
+                Remove-Item -LiteralPath $ProfileDir -Recurse -Force -ErrorAction SilentlyContinue
+                if (Test-Path -LiteralPath $ProfileDir) {
+                    Start-Sleep -Milliseconds 600
+                    Remove-Item -LiteralPath $ProfileDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+                if (Test-Path -LiteralPath $ProfileDir) {
+                    Write-Host "Could not remove the old DeepSeek browser sign-in. Close any open DeepSeek sign-in window and run this file again." -ForegroundColor Yellow
+                } else {
+                    Remove-Item -LiteralPath $SessionFile -Force -ErrorAction SilentlyContinue
+                    Invoke-DeepSeekSignIn
+                }
+            } else {
+                Write-Host "Keeping the saved DeepSeek sign-in."
+            }
         }
     } finally {
         Pop-Location
