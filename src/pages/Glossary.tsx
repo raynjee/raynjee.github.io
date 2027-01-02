@@ -65,6 +65,23 @@ const EXTRACTION_PROMPT = [
   'Example: [{"term":"周娇娇","translation":"Zhou Jiaojiao","category":"character","gender":"F","tags":["protagonist"],"notes":"Protagonist"},{"term":"青云宗","translation":"Azure Cloud Sect","category":"location","gender":null,"tags":["sect","organization"],"notes":"The sect where the story begins"}]',
 ].join("\n");
 
+// DeepSeek runs through the user's web account, so its glossary request reads
+// like a note from a translator instead of a scripted prompt.
+const DEEPSEEK_EXTRACTION_PROMPT = [
+  "Hi! I'm translating a Chinese novel into English and putting together a glossary first.",
+  "Could you read the passage below and list every character name, family title, place name, difficult word and slang term it uses? Please go through it paragraph by paragraph and don't skip anything.",
+  "",
+  "Please answer with a plain JSON array only — no markdown code fences and nothing before or after it. Each item should be an object with these fields:",
+  "- term: the original Chinese text",
+  "- translation: the English meaning",
+  '- category: "character", "location", "word" or "slang"',
+  '- gender: "F", "M", "N" or null for things that are not people. For characters, judge from name patterns (芳 is usually female, 强 usually male), titles (奶奶, 叔叔) and the context.',
+  '- tags: short lowercase English labels such as "sect", "technique", "title", "item", "creature", "organization", "family" or "nickname"; use [] when none apply, and don\'t repeat the category as a tag',
+  "- notes: one short English sentence about who or what it is",
+  "",
+  'For example: [{"term":"周娇娇","translation":"Zhou Jiaojiao","category":"character","gender":"F","tags":["protagonist"],"notes":"Protagonist"},{"term":"青云宗","translation":"Azure Cloud Sect","category":"location","gender":null,"tags":["sect","organization"],"notes":"The sect where the story begins"}]',
+].join("\n");
+
 // ── Helpers ───────────────────────────────────────────────────────────
 
 function formatEta(remaining: number, avgChunkMs: number): string {
@@ -511,14 +528,24 @@ export default function Glossary() {
         // Time this chunk to build a real average.
         const chunkStart = Date.now();
 
-        const chunkPrompt = [
-          `This is portion ${ci + 1} of ${totalChunks} of a novel. Extract glossary entries from ONLY the text below.`,
-          ci < totalChunks - 1
-            ? "Do NOT repeat terms you found in earlier portions unless you discover NEW information about them (e.g., a more accurate translation or clearer gender)."
-            : "This is the final portion. Include any remaining terms you find, but skip terms already covered in earlier portions if you have nothing new to add.",
-          "",
-          chunks[ci],
-        ].join("\n");
+        const isDeepSeek = engine.id === "deepseek";
+        const chunkPrompt = isDeepSeek
+          ? [
+              `Here is part ${ci + 1} of ${totalChunks} of the book. Please list the terms from this text only.`,
+              ci < totalChunks - 1
+                ? "If a term already came up in an earlier part, skip it unless you find something new about it, like a better translation or a clearer gender."
+                : "This is the last part, so include any terms that haven't been covered yet.",
+              "",
+              chunks[ci],
+            ].join("\n")
+          : [
+              `This is portion ${ci + 1} of ${totalChunks} of a novel. Extract glossary entries from ONLY the text below.`,
+              ci < totalChunks - 1
+                ? "Do NOT repeat terms you found in earlier portions unless you discover NEW information about them (e.g., a more accurate translation or clearer gender)."
+                : "This is the final portion. Include any remaining terms you find, but skip terms already covered in earlier portions if you have nothing new to add.",
+              "",
+              chunks[ci],
+            ].join("\n");
 
         let rateLimitAttempts = 0;
         const controller = new AbortController();
@@ -529,8 +556,8 @@ export default function Glossary() {
           let raw: string;
           try {
             raw = await engine.client.callRaw(cfg, {
-              system: EXTRACTION_PROMPT,
-              user: chunkPrompt,
+              system: isDeepSeek ? "" : EXTRACTION_PROMPT,
+              user: isDeepSeek ? `${DEEPSEEK_EXTRACTION_PROMPT}\n\n${chunkPrompt}` : chunkPrompt,
               temperature: 0.35,
               maxOutputTokens: 8192,
               signal: controller.signal,

@@ -1,15 +1,19 @@
 // Serial queue and rate gate for the local DeepSeek helper.
 // The Deepseek-API server handles one request at a time and allows 30 /v1
 // requests per minute per client IP, including /v1/models. This gate sends one
-// request at a time, spaces their starts over a 60-second window, retries a 429
-// after the advised delay, and lets callers cancel a request that is still
-// waiting for its turn. Translation requests can also wait for the helper when
-// it is closed or not started yet, then continue on their own.
+// request at a time, keeps a slower human-like pace with a short random pause
+// between requests and a 12-per-minute window, retries a 429 after the advised
+// delay, and lets callers cancel a request that is still waiting for its turn.
+// Translation requests can also wait for the helper when it is closed or not
+// started yet, then continue on their own.
 
 import { DEEPSEEK_HELPER_URL } from "./deepseek-helper";
 
-export const DEEPSEEK_RPM = 30;
+export const DEEPSEEK_RPM = 12;
 export const DEEPSEEK_WINDOW_MS = 60_000;
+// A short random pause between requests, like a person typing the next one.
+const HUMAN_GAP_MIN_MS = 3_000;
+const HUMAN_GAP_RANGE_MS = 5_000;
 const MAX_429_RETRIES = 3;
 const MIN_RETRY_MS = 1_000;
 const MAX_RETRY_MS = 65_000;
@@ -47,6 +51,8 @@ interface HelperProbe {
 }
 
 const callTimes: number[] = [];
+/** Earliest time the next request may start, for the random pause. */
+let nextEarliestSendAt = 0;
 const jobs: Job[] = [];
 let active = false;
 let pumping = false;
@@ -148,11 +154,12 @@ async function waitForHelper(job: Job): Promise<HelperProbe> {
 
 async function runJob(job: Job): Promise<Response> {
   for (let attempt = 0; ; attempt++) {
-    // Wait for a slot in the 30-per-minute window.
+    // Wait for a slot in the minute window and for the short human-like pause.
     job.waiting = true;
     for (;;) {
       if (job.signal?.aborted) throw waitAbortError();
-      const waitMs = nextSlotWait(Date.now());
+      const now = Date.now();
+      const waitMs = Math.max(nextSlotWait(now), nextEarliestSendAt - now);
       if (waitMs <= 0) break;
       if (await wait(waitMs, job.signal)) throw waitAbortError();
     }
@@ -183,6 +190,8 @@ async function runJob(job: Job): Promise<Response> {
 
     const slotAt = Date.now();
     callTimes.push(slotAt);
+    nextEarliestSendAt =
+      slotAt + HUMAN_GAP_MIN_MS + Math.floor(Math.random() * HUMAN_GAP_RANGE_MS);
     active = true;
     let res: Response | null = null;
     let fetchError: unknown = null;
@@ -315,7 +324,7 @@ export function getDeepSeekGateStatus(): DeepSeekGateStatus {
     waitReason = "rate-limit";
     waitMs = retryUntil - now;
   } else if (!active && jobs.length > 0) {
-    const slotWait = nextSlotWait(now);
+    const slotWait = Math.max(nextSlotWait(now), nextEarliestSendAt - now);
     if (slotWait > 0) {
       waitReason = "rate-limit";
       waitMs = slotWait;

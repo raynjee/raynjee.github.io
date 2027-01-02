@@ -251,7 +251,7 @@ export const PROVIDER_META: Record<ProviderId, ProviderMeta> = {
     name: "DeepSeek",
     shortName: "DeepSeek",
     description:
-      "DeepSeek Chat through your free chat.deepseek.com account. A small helper runs on your computer, so no API key is needed. Download the one-click setup; the helper runs in the background, then translate. The helper allows 30 requests a minute and handles one request at a time, so long books run slowly.",
+      "DeepSeek Chat through your free chat.deepseek.com account. A small helper runs on your computer, so no API key is needed. Download the one-click setup; the helper runs in the background, then translate. The helper handles one request at a time, and the studio pauses briefly between requests, so long books run slowly.",
     keyUrl: "https://github.com/sums001/Deepseek-API",
     keyUrlLabel: "Deepseek-API on GitHub",
     placeholder: "",
@@ -260,21 +260,21 @@ export const PROVIDER_META: Record<ProviderId, ProviderMeta> = {
     modelHint:
       "Pick a model from the list or type any ID. Press Refresh to load the models from the local DeepSeek server.",
     defaultModel: "deepseek-chat",
-    defaultRpm: 30,
+    defaultRpm: 12,
     requiresKey: false,
     badge: "Local helper · no API key",
     fallbackModels: [
       {
         id: "deepseek-chat",
         label: "DeepSeek Chat (fast)",
-        note: "Instant model. Best for long books. The local helper allows about 30 requests a minute.",
-        freeRpm: 30,
+        note: "Instant model. Best for long books. The studio sends requests one at a time with a short pause between them.",
+        freeRpm: 12,
       },
       {
         id: "deepseek-expert",
         label: "DeepSeek Expert (stronger)",
-        note: "Stronger and slower. The local helper allows about 30 requests a minute.",
-        freeRpm: 30,
+        note: "Stronger and slower. The studio sends requests one at a time with a short pause between them.",
+        freeRpm: 12,
       },
     ],
   },

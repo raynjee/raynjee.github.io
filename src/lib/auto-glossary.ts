@@ -210,14 +210,7 @@ export function buildBackgroundPlan(
   return { chunks, capped };
 }
 
-/** Build the user message for one background scan part. */
-export function buildBackgroundUserPrompt(
-  title: string,
-  part: number,
-  total: number,
-  knownNames: string[],
-  excerpt: string,
-): string {
+function collectKnownNames(knownNames: string[]): string[] {
   const names: string[] = [];
   const seen = new Set<string>();
   let budget = KNOWN_NAMES_BUDGET;
@@ -229,6 +222,70 @@ export function buildBackgroundUserPrompt(
     names.push(name);
     budget -= name.length + 2;
   }
+  return names;
+}
+
+// DeepSeek runs through the user's web account, so its character scan reads
+// like a note from a translator instead of a scripted prompt.
+const DEEPSEEK_CHARACTER_RULES = [
+  "Please answer with a plain JSON array only — no markdown fences and nothing before or after it. Give [] if there are no named characters.",
+  "Each item should be an object with these fields:",
+  "- term: the name exactly as written in the original text, in its original script",
+  "- translation: the character's English name or romanization for a published English edition",
+  '- category: always "character"',
+  '- gender: "F", "M", "N" or null when unknown',
+  '- tags: short lowercase English labels like "protagonist", "antagonist", "supporting", "minor", "family", "sect", "title", "nickname" or "alias"; use [] if none apply, and don\'t repeat the category as a tag',
+  "- notes: one short English sentence about who the character is and their role or relationship",
+  "- Only named people or named sentient characters — no places, organizations or generic titles. List each character once, with the most complete name.",
+].join("\n");
+
+/** A natural single-message prompt for DeepSeek character scans. */
+export function buildDeepSeekCharacterPrompt(
+  kind: "opening" | "background",
+  title: string,
+  part: number,
+  total: number,
+  knownNames: string[],
+  excerpt: string,
+): string {
+  const book = title.trim() ? `“${title.trim()}”` : "this book";
+  const lines: string[] = [];
+  if (kind === "opening") {
+    lines.push(
+      `Hi! I just started translating ${book} and I'm putting together a list of its characters. Could you read this opening excerpt and tell me the names of every character in it?`,
+      "",
+      "Here is the excerpt:",
+      excerpt,
+      "",
+      DEEPSEEK_CHARACTER_RULES,
+    );
+  } else {
+    const names = collectKnownNames(knownNames);
+    lines.push(
+      `Hi again! I'm still building the character list for ${book}. Here is part ${part} of ${total} of the book — please name any characters that are new, or that now appear with a fuller name. Skip anyone already on the list, and give [] if nobody new shows up.`,
+      "",
+      names.length > 0
+        ? `Already on the list: ${names.join(", ")}.`
+        : "There is no one on the list yet.",
+      "",
+      "Here is the excerpt:",
+      excerpt,
+      "",
+      DEEPSEEK_CHARACTER_RULES,
+    );
+  }
+  return `${lines.join("\n")}\n\nThanks!`;
+}
+
+/** Build the user message for one background scan part. */
+export function buildBackgroundUserPrompt(
+  title: string,
+  part: number,
+  total: number,
+  knownNames: string[],
+  excerpt: string,
+): string {
+  const names = collectKnownNames(knownNames);
   const lines = [
     `This is part ${part} of ${total} of the rest of the book “${title}”. Find named characters in this excerpt that are not in the already-known list.`,
   ];
@@ -1115,15 +1172,25 @@ async function callCharacterChunk(
   knownNames: string[],
 ): Promise<string> {
   if (!engine.cfg) throw new Error("No engine configuration found.");
+  const useNaturalPrompt = engine.cfg.id === "deepseek";
   const request = {
-    system: BACKGROUND_CHARACTER_PROMPT,
-    user: buildBackgroundUserPrompt(
-      job.book.title,
-      job.index + 1,
-      job.chunks.length,
-      knownNames,
-      job.chunks[job.index],
-    ),
+    system: useNaturalPrompt ? "" : BACKGROUND_CHARACTER_PROMPT,
+    user: useNaturalPrompt
+      ? buildDeepSeekCharacterPrompt(
+          "background",
+          job.book.title,
+          job.index + 1,
+          job.chunks.length,
+          knownNames,
+          job.chunks[job.index],
+        )
+      : buildBackgroundUserPrompt(
+          job.book.title,
+          job.index + 1,
+          job.chunks.length,
+          knownNames,
+          job.chunks[job.index],
+        ),
     temperature: 0.2,
     maxOutputTokens: 4096,
   };
@@ -1290,13 +1357,16 @@ async function callCharacterScan(
   excerpt: string,
 ): Promise<string> {
   if (!engine.cfg) throw new Error("No engine configuration found.");
+  const useNaturalPrompt = engine.cfg.id === "deepseek";
   const request = {
-    system: OPENING_CHARACTER_PROMPT,
-    user: [
-      "Here is the opening excerpt of the book. Identify the named characters in it.",
-      "",
-      excerpt,
-    ].join("\n"),
+    system: useNaturalPrompt ? "" : OPENING_CHARACTER_PROMPT,
+    user: useNaturalPrompt
+      ? buildDeepSeekCharacterPrompt("opening", "", 1, 1, [], excerpt)
+      : [
+          "Here is the opening excerpt of the book. Identify the named characters in it.",
+          "",
+          excerpt,
+        ].join("\n"),
     temperature: 0.2,
     maxOutputTokens: 4096,
   };

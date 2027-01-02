@@ -167,7 +167,7 @@ os.chdir(ROOT)
 HOST = "127.0.0.1"
 PORT = 8000
 # Bumped when the launcher changes so Settings can ask for a setup rerun.
-LAUNCHER_REVISION = 5
+LAUNCHER_REVISION = 6
 
 SESSION_FILE = ROOT / "session" / "session.json"
 PROFILE_DIR = Path(os.getenv("DEEPSEEK_PROFILE_DIR", ROOT / "session" / "profile"))
@@ -445,7 +445,8 @@ def install_cookie_filter(ds_auth):
 
 
 def install_deepseek_fixes(ds_client, ds_auth):
-    """Make the helper read the current DeepSeek web stream and its errors.
+    """Make the helper read the current DeepSeek web stream and its errors,
+    and make its requests look like the DeepSeek web client's own calls.
 
     DeepSeek reports a blocked or limited reply inside an HTTP 200 stream: an
     SSE error, toast or hint frame, or a plain JSON body for a muted account.
@@ -684,6 +685,19 @@ def install_deepseek_fixes(ds_client, ds_auth):
         try:
             headers.pop("x-app-version", None)
             headers["x-client-version"] = "2.10.2"
+            # Look like the real web client's own fetch calls.
+            ua = str(headers.get("user-agent") or "")
+            platform = "Windows" if "Windows" in ua else "Linux" if "Linux" in ua else "macOS"
+            headers["accept-language"] = "en-US,en;q=0.9"
+            headers["priority"] = "u=1, i"
+            headers["sec-ch-ua"] = (
+                '"Google Chrome";v="159", "Chromium";v="159", "Not-A.Brand";v="24"'
+            )
+            headers["sec-ch-ua-mobile"] = "?0"
+            headers["sec-ch-ua-platform"] = '"%s"' % platform
+            headers["sec-fetch-dest"] = "empty"
+            headers["sec-fetch-mode"] = "cors"
+            headers["sec-fetch-site"] = "same-origin"
         except Exception:
             pass
         return headers

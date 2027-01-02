@@ -17,7 +17,12 @@ import { deepseekQueuedFetch, isDeepSeekWaitAbort } from "./deepseek-gate";
 import { DEEPSEEK_HELPER_URL } from "./deepseek-helper";
 import { waitForRpmSlot } from "./rate-limit";
 import { recordProviderCall } from "./speed";
-import { buildTranslationPrompts, parseNumberedResponse } from "./prompt";
+import {
+  buildDeepSeekPingPrompt,
+  buildDeepSeekTranslationPrompt,
+  buildTranslationPrompts,
+  parseNumberedResponse,
+} from "./prompt";
 
 export type OpenAICompatId = "groq" | "nvidia" | "openrouter" | "deepseek";
 
@@ -213,7 +218,7 @@ function describeHttpError(
     if (status === 429) {
       return {
         message:
-          "DeepSeek's 30-requests-per-minute limit was reached. The studio will wait and try again.",
+          "DeepSeek is getting requests too fast. The studio will pause and try again.",
         fatal: false,
         retryWithNextKey: false,
       };
@@ -351,6 +356,14 @@ function extractContent(
 
 // ── Low-level request helper (also used by glossary extraction) ──────────
 
+/** One plain message for the DeepSeek helper, with no role labels. */
+function mergeDeepSeekPrompt(system: string, user: string): string {
+  const parts: string[] = [];
+  if (system.trim()) parts.push(system.trim());
+  if (user.trim()) parts.push(user.trim());
+  return parts.join("\n\n");
+}
+
 export async function callOpenAIRaw(
   id: OpenAICompatId,
   cfg: ProviderConfig | undefined,
@@ -383,7 +396,7 @@ export async function callOpenAIRaw(
 
   const model = normalizeModelFor(id, cfg.model);
   const base = openAIBaseUrl(id);
-  // DeepSeek has its own fixed 30-per-minute gate; do not count it twice.
+  // DeepSeek has its own fixed gate; do not count it twice.
   if (id !== "deepseek") await waitForRpmSlot();
   recordProviderCall(id);
 
@@ -393,12 +406,18 @@ export async function callOpenAIRaw(
   };
   if (id === "openrouter") headers["X-Title"] = "RaynETS";
 
+  // DeepSeek requests go through the user's web account. Send one plain
+  // message, so the helper never adds "System:" / "User:" labels.
+  const messages =
+    id === "deepseek"
+      ? [{ role: "user", content: mergeDeepSeekPrompt(request.system, request.user) }]
+      : [
+          { role: "system", content: request.system },
+          { role: "user", content: request.user },
+        ];
   const body = JSON.stringify({
     model,
-    messages: [
-      { role: "system", content: request.system },
-      { role: "user", content: request.user },
-    ],
+    messages,
     temperature: request.temperature ?? 0.5,
     max_tokens: request.maxOutputTokens ?? 8192,
     stream: false,
@@ -508,7 +527,10 @@ export async function callOpenAI(
   cfg: ProviderConfig,
   req: TranslateRequest,
 ): Promise<Omit<TranslateResult, "provider">> {
-  const { system, user } = buildTranslationPrompts(req);
+  const { system, user } =
+    id === "deepseek"
+      ? { system: "", user: buildDeepSeekTranslationPrompt(req) }
+      : buildTranslationPrompts(req);
   const text = await callOpenAIRaw(id, cfg, {
     system,
     user,
@@ -537,9 +559,15 @@ export async function testOpenAI(
   }
   const model = normalizeModelFor(id, cfg.model);
   try {
+    const ping =
+      id === "deepseek"
+        ? { system: "", user: buildDeepSeekPingPrompt() }
+        : {
+            system: "You are a connection check. Reply with the single word OK.",
+            user: "ping",
+          };
     await callOpenAIRaw(id, cfg, {
-      system: "You are a connection check. Reply with the single word OK.",
-      user: "ping",
+      ...ping,
       temperature: 0,
       maxOutputTokens: 512,
     });
@@ -598,7 +626,7 @@ export async function listOpenAIModels(
   if (!res) {
     if (id === "deepseek" && lastStatus === 429) {
       throw new Error(
-        "DeepSeek's 30-requests-per-minute limit was reached. Wait a minute and press Refresh models.",
+        "DeepSeek is getting requests too fast. Wait a moment and press Refresh models.",
       );
     }
     throw new Error(`Could not load ${meta.name} models (HTTP ${lastStatus}).`);

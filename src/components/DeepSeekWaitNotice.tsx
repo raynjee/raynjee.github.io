@@ -27,7 +27,7 @@ export function DeepSeekWaitNotice({
     >
       <Clock className="w-4 h-4 mt-0.5 shrink-0 text-primary" strokeWidth={1.7} />
       <span>
-        Waiting for DeepSeek&apos;s 30-per-minute limit — next request in about{" "}
+        Waiting for the next DeepSeek request — about{" "}
         <strong className="font-semibold tabular-nums">{seconds}s</strong>.{" "}
         {canStop ? "Pause or Stop cancels this wait." : "Pause cancels this wait."}
       </span>

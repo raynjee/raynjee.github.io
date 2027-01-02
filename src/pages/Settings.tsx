@@ -662,7 +662,7 @@ function ModelPicker({
     .filter(Boolean)
     .join("|");
   // DeepSeek uses two known models; refresh only when asked so opening
-  // Settings does not spend one of its 30 requests per minute.
+  // Settings does not spend a DeepSeek request slot.
   const canAutoLoad = providerId === "openrouter" || keySig.length > 0;
 
   const loadModels = async () => {
@@ -862,7 +862,7 @@ function RpmControl({
   );
 }
 
-// DeepSeek has a fixed 30-per-minute limit in its helper. This card shows its
+// The DeepSeek helper has a fixed request limit. This card shows the studio's
 // own usage and wait state instead of the adjustable RPM slider.
 function DeepSeekRateCard() {
   const gate = useDeepSeekGateStatus();
@@ -897,9 +897,9 @@ function DeepSeekRateCard() {
         />
       </div>
       <p className="mt-3 text-xs text-muted-foreground leading-relaxed">
-        DeepSeek&apos;s helper allows {gate.limit} requests a minute and handles one request at a
-        time. The studio sends one request at a time and waits when the limit is reached, so long
-        books do not fail.
+        The studio sends one request at a time to DeepSeek and leaves a short pause between
+        requests, with a cap of {gate.limit} requests a minute. It waits when the cap is reached,
+        so long books do not fail.
         {gate.waitReason === "rate-limit" && waitSeconds > 0
           ? ` Waiting for the limit — next request in about ${waitSeconds}s.`
           : ""}

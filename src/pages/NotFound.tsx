@@ -105,7 +105,7 @@ const FAQ = [
   },
   {
     q: "What happens when I reach a free limit on a long book?",
-    a: "Each engine has its own limits. Gemini Flash-Lite models allow roughly 500 requests a day per project; Groq allows about 100 requests a day for each model on the free plan; OpenRouter free models have low daily caps. DeepSeek's local helper allows 30 requests a minute and handles one request at a time; the studio queues its requests and waits instead of failing. The studio splits the text into safe sections and paces requests. If a limit is reached, add another key, wait for the reset, switch engine in Settings, or press Resume translation. Your progress is saved.",
+    a: "Each engine has its own limits. Gemini Flash-Lite models allow roughly 500 requests a day per project; Groq allows about 100 requests a day for each model on the free plan; OpenRouter free models have low daily caps. DeepSeek's local helper handles one request at a time, and the studio pauses briefly between requests; it queues them and waits instead of failing. The studio splits the text into safe sections and paces requests. If a limit is reached, add another key, wait for the reset, switch engine in Settings, or press Resume translation. Your progress is saved.",
   },
   {
     q: "Can I edit a translation?",

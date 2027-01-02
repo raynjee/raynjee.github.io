@@ -36,7 +36,7 @@ import {
 } from "./openai-compat";
 import { isDeepSeekWaitAbort } from "./deepseek-gate";
 import { recordEngineSpeed } from "./speed";
-import { buildReviewPrompts, parseNumberedResponse } from "./prompt";
+import { buildDeepSeekReviewPrompt, buildReviewPrompts, parseNumberedResponse } from "./prompt";
 import { beginForegroundApiWork, endForegroundApiWork } from "../api-busy";
 
 export type { ModelOption } from "./catalog";
@@ -468,14 +468,18 @@ export class TranslationManager {
 
       const sourceParagraphs = ids.map((i) => args.paragraphs[i]);
       const englishParagraphs = ids.map((i) => rows[i]);
-      const { system, user } = buildReviewPrompts({
+      const reviewInput = {
         paragraphs: englishParagraphs,
         sourceParagraphs,
         source: resolveSourceLanguage(this.opts.source, sourceParagraphs),
         quality: this.opts.quality,
         contextHint: args.contextHint,
         glossary: args.glossary,
-      });
+      };
+      const { system, user } =
+        this.providerId === "deepseek"
+          ? { system: "", user: buildDeepSeekReviewPrompt(reviewInput) }
+          : buildReviewPrompts(reviewInput);
       const reply = await this.callReview(cfg, system, user);
       if (this.stopRequested) return { stopped: true };
       if (reply.stop) break;

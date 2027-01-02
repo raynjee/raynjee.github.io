@@ -18,6 +18,19 @@ export const FULL_BOOK_GLOSSARY_PROMPT = [
   "Keep translations consistent and natural for a published English edition.",
 ].join("\n");
 
+// DeepSeek runs through the user's web account, so its glossary request reads
+// like a note from a translator instead of a scripted prompt.
+export const FULL_BOOK_GLOSSARY_PROMPT_DEEPSEEK = [
+  "Hi! I'm preparing a glossary for a novel I'm translating into English.",
+  "Please read the excerpt below and list the important terms in it: every character name, title, alias, place, organization, cultivation or magic term, difficult word, idiom and slang expression. New or notable terms from this excerpt only, with natural, consistent English translations for a published edition.",
+  "",
+  "Please answer with a plain JSON array only — no markdown fences and nothing before or after it. Each item should be an object with these fields: term, translation, category, gender, tags, notes.",
+  '- category is exactly one of: "character", "location", "word", "slang".',
+  '- gender is "F", "M", "N" or null, and null for things that are not people.',
+  '- tags is an array of short lowercase English labels like "sect", "technique", "title", "item", "creature", "organization", "family" or "nickname"; use [] when none apply, and don\'t repeat the category as a tag.',
+  "- notes is one short English sentence about the term.",
+].join("\n");
+
 export type ExtractedGlossaryItem = {
   term?: string;
   translation?: string;
@@ -117,13 +130,16 @@ export async function extractFullBookGlossary(options: {
       try {
         let response: string;
         try {
+          const isDeepSeek = config.id === "deepseek";
           response = await client.callRaw(config, {
-            system: FULL_BOOK_GLOSSARY_PROMPT,
-            user: [
-              `This is excerpt ${index + 1} of ${chunks.length} of the book. List new or important terms from this excerpt only.`,
-              "",
-              chunks[index],
-            ].join("\n"),
+            system: isDeepSeek ? "" : FULL_BOOK_GLOSSARY_PROMPT,
+            user: isDeepSeek
+              ? `${FULL_BOOK_GLOSSARY_PROMPT_DEEPSEEK}\n\nHere is excerpt ${index + 1} of ${chunks.length}:\n\n${chunks[index]}`
+              : [
+                  `This is excerpt ${index + 1} of ${chunks.length} of the book. List new or important terms from this excerpt only.`,
+                  "",
+                  chunks[index],
+                ].join("\n"),
             temperature: 0.25,
             maxOutputTokens: 8192,
             signal: controller.signal,

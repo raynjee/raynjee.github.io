@@ -110,6 +110,13 @@ switches and text deltas, and it shows the reason when DeepSeek sends an error, 
 limit or account limit message inside a successful reply. Before, those replies came back
 as an empty answer.
 
+DeepSeek requests are made to look like a person using the web chat. Every DeepSeek
+prompt is one plain, friendly message with no "System:" or "User:" labels and varied
+wording, instead of a scripted prompt. The studio sends one request at a time with a short
+random pause between requests and caps DeepSeek at 12 requests a minute. The launcher also
+adds browser-style request headers (client hints, language, fetch site) and the current
+web client version. This lowers the risk that DeepSeek treats the account as a bot.
+
 While the helper runs, it refreshes the saved DeepSeek sign-in from its saved browser
 profile in the background about one hour before the 6-hour limit, so you rarely need
 to sign in again. If the saved sign-in cannot be refreshed, the helper opens a browser
@@ -128,8 +135,9 @@ again**, **Check for updates** (against the helper repository), and the start-he
 instructions. The launcher serves this status at `/raynets/status`.
 
 The helper handles one request at a time and allows 30 requests per minute, including
-model-list calls. The studio's DeepSeek gate queues requests, sends one at a time, spaces
-their starts over a 60-second window, and retries a 429 after the server's delay. During a
+model-list calls. The studio's DeepSeek gate queues requests, sends one at a time, leaves a
+short random pause (3 to 8 seconds) between requests, caps them at 12 a minute, and
+retries a 429 after the server's delay. During a
 wait the translation and glossary pages show the countdown. Pause cancels the wait and
 resumes it later. Where Stop is shown, Stop also cancels the wait and lets the request in
 flight finish. The Glossary page has Pause only. Long books run slowly, but requests wait

@@ -2,7 +2,7 @@
 // parser. Every provider receives the same instructions and returns the same
 // shape, so switching engines never changes how chapters are assembled.
 
-import type { GlossaryEntry } from "../types";
+import type { GlossaryEntry, Quality } from "../types";
 import { entryTags } from "../glossary";
 import type { TranslateRequest } from "./types";
 
@@ -114,11 +114,11 @@ const GLOSSARY_GROUPS: Array<{ category: GlossaryEntry["category"]; heading: str
   { category: "slang", heading: "Slang & expressions" },
 ];
 
-function buildGlossaryBlock(
+function glossarySections(
   entries: GlossaryEntry[] | undefined,
   paragraphs: string[],
   contextHint?: string,
-): string | null {
+): string[] | null {
   if (!entries || entries.length === 0) return null;
 
   const sourceText = `${contextHint ?? ""}\n${paragraphs.join("\n")}`.toLowerCase();
@@ -169,7 +169,16 @@ function buildGlossaryBlock(
     if (lines && lines.length > 0) sections.push(`${group.heading}:`, ...lines);
   }
   if (sections.length === 0) return null;
+  return sections;
+}
 
+function buildGlossaryBlock(
+  entries: GlossaryEntry[] | undefined,
+  paragraphs: string[],
+  contextHint?: string,
+): string | null {
+  const sections = glossarySections(entries, paragraphs, contextHint);
+  if (!sections) return null;
   return [
     "=== BOOK GLOSSARY — MANDATORY TERMINOLOGY ===",
     "The entries below are the approved English translations for this book. Following them is MANDATORY:",
@@ -178,6 +187,20 @@ function buildGlossaryBlock(
     "3. Apply an entry inside longer names, titles, and phrases as well.",
     "4. Keep the same spelling for each term in every paragraph and every chapter.",
     "5. Use gender, tags, and notes only for grammar and context (for example, pronoun choice). Never change the approved translation.",
+    "",
+    ...sections,
+  ].join("\n");
+}
+
+function buildDeepSeekGlossaryNote(
+  entries: GlossaryEntry[] | undefined,
+  paragraphs: string[],
+  contextHint?: string,
+): string | null {
+  const sections = glossarySections(entries, paragraphs, contextHint);
+  if (!sections) return null;
+  return [
+    "One important thing: this book has an approved term list. Whenever one of the original terms below appears in the text, please use its English version exactly as written. These take priority over any other wording, and each term should keep the same spelling in every paragraph. The tags and notes are only for grammar and context (like choosing a pronoun), so please don't change the approved English wording.",
     "",
     ...sections,
   ].join("\n");
@@ -201,6 +224,126 @@ function buildUserPrompt(req: TranslateRequest, hasGlossary: boolean): string {
         ]
       : []),
   ].join("\n");
+}
+
+// ── DeepSeek natural prompts ─────────────────────────────────────────────
+// DeepSeek runs through the user's own web account. The helper sends one
+// plain text message, so these prompts read like a note from a translator:
+// no "System:" / "User:" labels, no all-caps commands, and a few different
+// phrasings so repeated requests do not look like a script.
+
+const DEEPSEEK_TRANSLATE_OPENERS = [
+  "Hi! I'm translating a novel and could use your help with the next part.",
+  "Hey, can you help me translate another piece of this novel?",
+  "Hello! I have another passage from a novel I'm translating into English.",
+  "Hi again — could you translate the following part of my book for me?",
+  "Hey there! I'm working on a novel translation and would appreciate your help with this passage.",
+];
+
+const DEEPSEEK_REVIEW_OPENERS = [
+  "Hey, could you proofread an English translation for me?",
+  "Hi! Can you help me polish an English translation?",
+  "Hello again — I'd like a careful proofread of the English text below.",
+  "Hey, would you mind reading over this English translation?",
+];
+
+const DEEPSEEK_CLOSERS = [
+  "Thanks a lot!",
+  "Thank you — that's a big help.",
+  "Thanks for the help!",
+  "Thanks, I really appreciate it.",
+  "Many thanks!",
+];
+
+function pickOne<T>(items: readonly T[]): T {
+  return items[Math.floor(Math.random() * items.length)];
+}
+
+function naturalQualityNote(quality: Quality | undefined, review: boolean): string {
+  if (quality === "high") {
+    return review
+      ? "- I'd like it polished to a published-novel standard."
+      : "- I'd like a polished, literary translation that reads like a published novel.";
+  }
+  if (quality === "fast") {
+    return review
+      ? "- A light touch is fine — just make it clear and easy to read."
+      : "- A clear, straightforward translation is fine — no need to make it fancy.";
+  }
+  return review
+    ? "- Natural and smooth is the goal."
+    : "- I'd like a natural, balanced translation that reads smoothly.";
+}
+
+function isCjkSourceLanguage(source: ReviewRequest["source"]): boolean {
+  return source === "zh" || source === "ja" || source === "ko" || source === "auto";
+}
+
+/** One natural message for a DeepSeek translation request. */
+export function buildDeepSeekTranslationPrompt(req: TranslateRequest): string {
+  const source = sourceLabel(req.source);
+  const isCjkSource = isCjkSourceLanguage(req.source);
+  const glossary = buildDeepSeekGlossaryNote(req.glossary, req.paragraphs, req.contextHint);
+  const lines: string[] = [pickOne(DEEPSEEK_TRANSLATE_OPENERS), ""];
+  if (req.contextHint?.trim()) {
+    lines.push(`A little context: ${req.contextHint.trim()}`, "");
+  }
+  lines.push(
+    `Could you translate the numbered paragraphs below from ${source} into English? Please keep the narrator's voice, the tone, the jokes, the idioms and the sound effects natural, and keep the author's style. If an honorific or old-fashioned term matters, you can keep it and add a short English gloss in parentheses where it reads naturally.`,
+    "",
+    "A few things that would help:",
+    isCjkSource
+      ? "- Please write only in English. Don't leave any Chinese, Japanese or Korean characters in the translation — spell names and phrases out in Latin letters."
+      : "- Please write only in natural English.",
+    naturalQualityNote(req.quality, false),
+    '- Put each translated paragraph on its own line, starting with its number in square brackets like "[1] ...". Keep every sentence, the same order and the same number of paragraphs.',
+    "- Please don't add notes, explanations or commentary — just the translation.",
+  );
+  if (glossary) lines.push("", glossary);
+  lines.push(
+    "",
+    "Here is the text:",
+    req.paragraphs.map((p, i) => `[${i + 1}] ${p}`).join("\n"),
+    "",
+    pickOne(DEEPSEEK_CLOSERS),
+  );
+  return lines.join("\n");
+}
+
+/** One natural message for a DeepSeek proofreading request. */
+export function buildDeepSeekReviewPrompt(req: ReviewRequest): string {
+  const source = sourceLabel(req.source);
+  const isCjkSource = isCjkSourceLanguage(req.source);
+  const glossary = buildDeepSeekGlossaryNote(req.glossary, req.sourceParagraphs, req.contextHint);
+  const lines: string[] = [pickOne(DEEPSEEK_REVIEW_OPENERS), ""];
+  if (req.contextHint?.trim()) {
+    lines.push(`A little context: ${req.contextHint.trim()}`, "");
+  }
+  lines.push(
+    `These paragraphs were translated from ${source} into English. Please fix anything that sounds awkward, confusing, unclear, unnatural or grammatically wrong, so every paragraph makes sense on its own and reads smoothly. Keep the meaning, plot details, names, numbers, jokes and tone, and keep the author's choices — please don't add or remove events, summarize, shorten, censor or explain. If a paragraph is already clear and natural, just leave it unchanged.`,
+    "",
+    "A few small things to keep in mind:",
+    isCjkSource
+      ? "- Please write only in English. Don't leave any Chinese, Japanese or Korean characters in the revised text — spell names and phrases out in Latin letters."
+      : "- Please write only in natural English.",
+    naturalQualityNote(req.quality, true),
+    '- Keep the same paragraphs in the same order and with the same numbers. Start each one on a new line, like "[1] Revised text", and keep all of it even when a paragraph is several sentences long.',
+    "- Please don't add commentary, explanations or translator's notes.",
+  );
+  if (glossary) lines.push("", glossary);
+  lines.push(
+    "",
+    "Here are the paragraphs:",
+    req.paragraphs.map((p, i) => `[${i + 1}] ${p}`).join("\n"),
+    "",
+    pickOne(DEEPSEEK_CLOSERS),
+  );
+  return lines.join("\n");
+}
+
+/** Short natural check for the DeepSeek helper connection test. */
+export function buildDeepSeekPingPrompt(): string {
+  return 'Hi! Quick connection test — please reply with just "OK". Thanks!';
 }
 
 function sourceLabel(s: string): string {

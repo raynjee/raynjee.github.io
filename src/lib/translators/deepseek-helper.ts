@@ -3,7 +3,7 @@
 export const DEEPSEEK_HELPER_URL = "http://127.0.0.1:8000";
 
 /** Launcher revision in the setup files. Older installs report less or nothing. */
-export const DEEPSEEK_HELPER_LAUNCHER_REVISION = 5;
+export const DEEPSEEK_HELPER_LAUNCHER_REVISION = 6;
 
 export interface DeepSeekHelperStatus {
   running: boolean;
