@@ -447,7 +447,8 @@ function EnginePanel({
               <code className="font-mono text-foreground">bash raynets-deepseek-linux.sh</code> in
               a terminal. Re-run the file to start the helper again or update it; your DeepSeek
               sign-in is kept and a running helper is restarted for you. To use a different
-              DeepSeek account, run the file again and press Enter at the prompt. Local API:{" "}
+              DeepSeek account, run the file again and press Enter at the prompt. The helper
+              reuses one DeepSeek chat for up to 10 chapters and deletes it when done. Local API:{" "}
               <code className="font-mono text-foreground">http://127.0.0.1:8000/v1</code>.
             </p>
             <DeepSeekHelperStatusPanel />

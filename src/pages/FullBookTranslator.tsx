@@ -46,6 +46,7 @@ import {
   onDataChanged,
 } from "@/lib/db";
 import { getActiveEngine, TranslationManager } from "@/lib/translators/types";
+import { finishDeepSeekChat } from "@/lib/translators/deepseek-chat";
 import { fallbackModelLabel } from "@/lib/translators/catalog";
 import { buildTranslatedEpub } from "@/lib/epub";
 import { extractFullBookGlossary } from "@/lib/full-book-glossary";
@@ -538,6 +539,8 @@ export default function FullBookTranslator() {
 
         const result = await manager.translateChapter({
           paragraphs: chapter.paragraphs,
+          bookId: book.id,
+          chapterId: chapter.id,
           contextHint,
           glossary: glossaryForRun.length ? glossaryForRun : undefined,
           onProgress: (next) => {
@@ -591,6 +594,9 @@ export default function FullBookTranslator() {
         if (stopRef.current) break;
       }
 
+      if (!stopRef.current && failedCount === 0) {
+        void finishDeepSeekChat(book.id);
+      }
       notifyLibraryChanged();
 
       if (mountedRef.current) {

@@ -34,11 +34,12 @@ import { useNavigate, useParams } from "react-router";
 import { StudioShell } from "@/components/StudioShell";
 import { DeepSeekWaitNotice } from "@/components/DeepSeekWaitNotice";
 import { useLibrary, notifyLibraryChanged, saveTranslation } from "@/hooks/use-library";
-import { listChapters, getChapter, getTranslation, listGlossaryEntries, onDataChanged } from "@/lib/db";
+import { listChapters, getChapter, getTranslation, listGlossaryEntries, listTranslationsByBook, onDataChanged } from "@/lib/db";
 import { awaitAutoCharacterScan } from "@/lib/auto-glossary";
 import type { Book, Chapter, ChapterTranslation, GlossaryEntry } from "@/lib/types";
 import { useSettings } from "@/hooks/use-settings";
 import { TranslationManager } from "@/lib/translators/types";
+import { finishDeepSeekChat } from "@/lib/translators/deepseek-chat";
 import { getProviderMeta } from "@/lib/translators/catalog";
 import { ApiStatusPill } from "@/components/studio/ApiStatusPill";
 import { buildTranslatedEpub } from "@/lib/epub";
@@ -620,6 +621,8 @@ export default function BookReader() {
       const latestGlossary = await loadLatestGlossary();
       const result = await mgr.translateChapter({
         paragraphs: ch.paragraphs,
+        bookId: book.id,
+        chapterId: ch.id,
         contextHint: `Chapter: ${ch.title}. From ${book.title}.${buildBookMetaHint(book)}`,
         glossary: latestGlossary.length ? latestGlossary : undefined,
         onProgress: (p) => setProgress({ done: p.done, total: p.total, provider: p.provider, stage: p.stage }),
@@ -693,6 +696,18 @@ export default function BookReader() {
       if (!result.failed) {
         updateBookPrefs(book.id, { showOriginal: false });
         toast.success("Chapter translated.");
+        // Delete the reusable DeepSeek chat when every chapter is complete.
+        try {
+          const saved = await listTranslationsByBook(book.id);
+          const done = new Set(
+            saved.filter((t) => t.status === "completed").map((t) => t.chapterId),
+          );
+          if (chapters.length > 0 && chapters.every((c) => done.has(c.id))) {
+            void finishDeepSeekChat(book.id);
+          }
+        } catch {
+          // Chat cleanup never blocks a finished chapter.
+        }
         // ── Auto-advance: find next untranslated chapter ──────────
         if (autoAdvanceRef.current && !stopRef.current && mountedRef.current) {
           const currentIdx = chapters.findIndex((c) => c.id === ch.id);
@@ -805,6 +820,7 @@ export default function BookReader() {
     const mgr = makeManager();
     managerRef.current = mgr;
     const latestGlossary = await loadLatestGlossary();
+    let batchFailed = false;
     try {
       for (const c of remaining) {
         // Bail if the user paused OR the component has unmounted (we don't
@@ -830,6 +846,8 @@ export default function BookReader() {
         }
         try {              const result = await mgr.translateChapter({
                 paragraphs: c.paragraphs,
+                bookId: book.id,
+                chapterId: c.id,
                 contextHint: `Chapter: ${c.title}. From ${book.title}.${buildBookMetaHint(book)}`,
                 glossary: latestGlossary.length ? latestGlossary : undefined,
                 onProgress: (p) => {
@@ -886,6 +904,7 @@ export default function BookReader() {
             }
             break;
           }
+          if (result.failed) batchFailed = true;
           const finalTr: ChapterTranslation = {
             id: `${book.id}:${c.id}`,
             bookId: book.id,
@@ -904,6 +923,7 @@ export default function BookReader() {
           setTranslations((m) => ({ ...m, [c.id]: finalTr }));
           batchProgress.current.done += 1;
         } catch (err) {
+          batchFailed = true;
           const msg = err instanceof Error ? err.message : String(err);
           if (!mountedRef.current) break;
           // Persist the failure so the chapter index doesn't lie about state.
@@ -933,6 +953,9 @@ export default function BookReader() {
           }
           if (settings.pauseOnError) break;
         }}
+      if (!stopRef.current && mountedRef.current && !batchFailed) {
+        void finishDeepSeekChat(book.id);
+      }
       notifyLibraryChanged();
       if (mountedRef.current) toast.success("Batch translation complete.");
     } catch (err) {

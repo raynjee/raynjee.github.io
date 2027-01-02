@@ -120,7 +120,17 @@ function parseRetryAfter(res: Response): number | undefined {
  * or "Failed to initialise DeepSeek session: ..."). Show that reason so a
  * problem is not hidden behind a generic message.
  */
-function deepseekHelperError(apiMessage: string): { message: string; fatal: boolean } {
+function isDeepSeekStaleChatMessage(message: string): boolean {
+  return /rejected the old chat|invalid chat session|illegal_chat_session|chat session[^\n]{0,40}(not found|invalid|expired|does not exist|deleted)|invalid (parent[ _]?)?message[ _]?id|parent[ _]?message[ _]?id[^\n]{0,20}(invalid|not found|does not exist)|message[^\n]{0,20}(not found|does not exist)|invalid conversation|conversation[^\n]{0,40}(not found|invalid|expired|does not exist)|会话[^\n]{0,20}(不存在|已删除|无效|过期)|无效[^\n]{0,10}会话/i.test(
+    message,
+  );
+}
+
+function deepseekHelperError(apiMessage: string): {
+  message: string;
+  fatal: boolean;
+  staleChat?: boolean;
+} {
   const detail = apiMessage
     .replace(/^DeepSeek request failed:\s*/i, "")
     .replace(/^Failed to initialise DeepSeek session:\s*/i, "")
@@ -134,6 +144,13 @@ function deepseekHelperError(apiMessage: string): { message: string; fatal: bool
       message:
         "The DeepSeek helper sent too much saved browser data. Download and run the DeepSeek setup file again to update the helper, then try again.",
       fatal: true,
+    };
+  }
+  if (isDeepSeekStaleChatMessage(detail)) {
+    return {
+      message: "DeepSeek closed the old chat. The studio will start a new chat and try again.",
+      fatal: false,
+      staleChat: true,
     };
   }
   if (/limited this account|suspended|abuse|muted|banned|violation|under review/i.test(lower)) {
@@ -169,6 +186,7 @@ function deepseekHelperError(apiMessage: string): { message: string; fatal: bool
     return {
       message: "DeepSeek returned an empty answer. The studio will try again.",
       fatal: false,
+      staleChat: true,
     };
   }
   if (
@@ -194,7 +212,7 @@ function describeHttpError(
   status: number,
   model: string,
   rawBody: string,
-): { message: string; fatal: boolean; retryWithNextKey: boolean } {
+): { message: string; fatal: boolean; retryWithNextKey: boolean; staleChat?: boolean } {
   const meta = getProviderMeta(id);
   const { message: apiMessage, code } = parseErrorBody(rawBody);
   const lower = `${apiMessage} ${code}`.toLowerCase();
@@ -224,6 +242,14 @@ function describeHttpError(
       };
     }
     if (status === 400) {
+      if (isDeepSeekStaleChatMessage(apiMessage)) {
+        return {
+          message: "DeepSeek rejected the old chat. The studio will start a new chat and try again.",
+          fatal: false,
+          retryWithNextKey: false,
+          staleChat: true,
+        };
+      }
       return {
         message: `DeepSeek rejected the request: ${apiMessage.slice(0, 180)}`,
         fatal: false,
@@ -318,6 +344,7 @@ function describeHttpError(
 }
 
 interface ChatCompletionResponse {
+  conversation_id?: string | null;
   choices?: Array<{
     message?: {
       content?: string | Array<{ type?: string; text?: string }> | null;
@@ -405,6 +432,9 @@ export async function callOpenAIRaw(
     Authorization: `Bearer ${keys[0]}`,
   };
   if (id === "openrouter") headers["X-Title"] = "RaynETS";
+  // RaynETS chats stay open until deleted; one-off calls are deleted by the
+  // helper after the answer.
+  if (id === "deepseek") headers["X-RaynETS-Chat"] = request.deepseekChat ? "keep" : "temporary";
 
   // DeepSeek requests go through the user's web account. Send one plain
   // message, so the helper never adds "System:" / "User:" labels.
@@ -415,19 +445,23 @@ export async function callOpenAIRaw(
           { role: "system", content: request.system },
           { role: "user", content: request.user },
         ];
-  const body = JSON.stringify({
+  const basePayload = {
     model,
     messages,
     temperature: request.temperature ?? 0.5,
     max_tokens: request.maxOutputTokens ?? 8192,
     stream: false,
-  });
+  };
 
   const send = async (key: string): Promise<Response> => {
+    const payload =
+      id === "deepseek" && request.deepseekChat?.conversationId
+        ? { ...basePayload, conversation_id: request.deepseekChat.conversationId }
+        : basePayload;
     const init: RequestInit = {
       method: "POST",
       headers: { ...headers, Authorization: `Bearer ${key}` },
-      body,
+      body: JSON.stringify(payload),
     };
     if (id === "deepseek") {
       // The gate starts the timeout when the request is sent. The signal only
@@ -450,6 +484,7 @@ export async function callOpenAIRaw(
   };
 
   let lastError: ChatApiError | null = null;
+  let retriedOldChat = false;
 
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
@@ -460,6 +495,19 @@ export async function callOpenAIRaw(
         const raw = await res.text().catch(() => res.statusText);
         const retryAfterMs = parseRetryAfter(res);
         const described = describeHttpError(id, res.status, model, raw);
+        if (
+          id === "deepseek" &&
+          described.staleChat &&
+          request.deepseekChat?.conversationId &&
+          !retriedOldChat
+        ) {
+          // DeepSeek closed or forgot the reused chat. Delete it and try once
+          // more in a new chat.
+          retriedOldChat = true;
+          await request.deepseekChat.reject();
+          i -= 1;
+          continue;
+        }
         const error = fail(described.message, {
           status: res.status,
           retryAfterMs,
@@ -477,6 +525,9 @@ export async function callOpenAIRaw(
         throw fail(`${meta.name} sent an unreadable response. The studio will try again.`, {
           status: 502,
         });
+      }
+      if (id === "deepseek" && request.deepseekChat) {
+        request.deepseekChat.remember(data.conversation_id);
       }
       const text = extractContent(id, data);
       if (!text) {
@@ -537,6 +588,7 @@ export async function callOpenAI(
     temperature: req.quality === "high" ? 0.35 : req.quality === "balanced" ? 0.5 : 0.7,
     maxOutputTokens: 8192,
     signal: req.signal,
+    deepseekChat: req.deepseekChat,
     // Translations wait for a closed DeepSeek helper, then continue.
     waitForHelper: true,
   });

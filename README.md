@@ -101,6 +101,12 @@ press nothing, the saved sign-in is kept. The launcher sends only DeepSeek cooki
 the saved browser profile, so the request header stays small. A saved sign-in with too many cookies is captured again from the profile when the
 helper starts.
 
+The helper reuses one DeepSeek chat for up to 10 chapters. It deletes that chat when it
+starts the next chat or when the translation finishes. It deletes only chats created by
+RaynETS requests, never chats from your own DeepSeek website history, and it ignores
+delete failures. If DeepSeek rejects the reused chat, RaynETS deletes it and tries the
+request in a new chat.
+
 The launcher asks DeepSeek whether the saved sign-in token still works when it starts and
 before each background refresh. If DeepSeek says the sign-in ended (code `40003`,
 `INVALID_TOKEN`), the helper removes the rejected token from the saved browser profile.

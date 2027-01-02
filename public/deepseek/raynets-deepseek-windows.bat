@@ -149,17 +149,21 @@ try {
 """RaynETS launcher for the local DeepSeek helper.
 
 Starts the Deepseek-API server on http://127.0.0.1:8000, adds CORS headers
-for the RaynETS web app, reports status at /raynets/status, and keeps the
-saved DeepSeek sign-in fresh in the background.
+for the RaynETS web app, reports status at /raynets/status, keeps the saved
+DeepSeek sign-in fresh in the background, and deletes DeepSeek chats that
+RaynETS opened when they are no longer needed.
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import os
+import re
 import socket
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -167,7 +171,7 @@ os.chdir(ROOT)
 HOST = "127.0.0.1"
 PORT = 8000
 # Bumped when the launcher changes so Settings can ask for a setup rerun.
-LAUNCHER_REVISION = 7
+LAUNCHER_REVISION = 8
 
 SESSION_FILE = ROOT / "session" / "session.json"
 PROFILE_DIR = Path(os.getenv("DEEPSEEK_PROFILE_DIR", ROOT / "session" / "profile"))
@@ -193,6 +197,24 @@ SESSION_CHECK_SECONDS = 10 * 60
 SESSION_RETRY_SECONDS = 30 * 60
 SESSION_RETRY_MAX_SECONDS = 2 * 60 * 60
 SESSION_REFRESH_TIMEOUT = 20.0
+# RaynETS reuses one DeepSeek chat for up to 10 chapters and asks the helper
+# to delete it when a new chat starts or the translation finishes. Only chats
+# created by RaynETS requests are recorded, so the helper never deletes chats
+# made in the DeepSeek website by the user.
+OWNED_CHATS_FILE = ROOT / "session" / "raynets_chats.json"
+OWNED_CHATS_LIMIT = 300
+
+STALE_CHAT_RE = re.compile(
+    r"invalid chat session|illegal_chat_session|"
+    r"chat session[^\n]{0,40}(not found|invalid|expired|does not exist|deleted)|"
+    r"invalid (parent[ _]?)?message[ _]?id|"
+    r"parent[ _]?message[ _]?id[^\n]{0,20}(invalid|not found|does not exist)|"
+    r"message[^\n]{0,20}(not found|does not exist)|"
+    r"invalid conversation|"
+    r"conversation[^\n]{0,40}(not found|invalid|expired|does not exist)|"
+    r"会话[^\n]{0,20}(不存在|已删除|无效|过期)|无效[^\n]{0,10}会话",
+    re.IGNORECASE,
+)
 
 READ_TOKEN_JS = """
 () => {
@@ -245,6 +267,124 @@ def save_session(data) -> None:
     os.replace(temp, SESSION_FILE)
 
 
+_owned_lock = threading.Lock()
+_raynets_request_id = contextvars.ContextVar("raynets_request_id", default=None)
+_raynets_created = {}
+_raynets_created_lock = threading.Lock()
+_helper_client = None
+_helper_client_lock = threading.Lock()
+_ds_client_module = None
+
+
+def read_owned_chats():
+    """Return the chat session ids that RaynETS requests created."""
+    try:
+        data = json.loads(OWNED_CHATS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if isinstance(data, dict):
+        data = data.get("sessions")
+    if not isinstance(data, list):
+        return []
+    return [item for item in data if isinstance(item, str) and item][:OWNED_CHATS_LIMIT]
+
+
+def write_owned_chats(sessions):
+    try:
+        OWNED_CHATS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temp = OWNED_CHATS_FILE.with_name(f"raynets_chats.json.{os.getpid()}.tmp")
+        temp.write_text(
+            json.dumps({"sessions": sessions[:OWNED_CHATS_LIMIT]}, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(temp, OWNED_CHATS_FILE)
+    except Exception:
+        pass
+
+
+def remember_owned_chat(session_id):
+    if not session_id:
+        return
+    with _owned_lock:
+        sessions = read_owned_chats()
+        if session_id in sessions:
+            return
+        sessions.insert(0, session_id)
+        write_owned_chats(sessions)
+
+
+def forget_owned_chat(session_id):
+    with _owned_lock:
+        sessions = read_owned_chats()
+        if session_id in sessions:
+            write_owned_chats([item for item in sessions if item != session_id])
+
+
+def owned_chat(session_id):
+    if not session_id:
+        return False
+    with _owned_lock:
+        return session_id in read_owned_chats()
+
+
+def session_id_from_conversation(conversation_id):
+    if not isinstance(conversation_id, str):
+        return ""
+    return conversation_id.split(":", 1)[0].strip()
+
+
+def _delete_client():
+    """Return a signed-in client for a chat delete."""
+    global _helper_client
+    if _helper_client is not None:
+        return _helper_client
+    module = _ds_client_module
+    if module is None:
+        return None
+    with _helper_client_lock:
+        if _helper_client is None:
+            # Never open a sign-in window for a background chat delete.
+            _helper_client = module.DeepSeekClient(allow_interactive=False)
+    return _helper_client
+
+
+def delete_chat_session(client, session_id, timeout=8.0):
+    """Ask DeepSeek to delete one chat. Best effort: True when it worked."""
+    if client is None or not session_id:
+        return False
+    try:
+        response = client._http.post(
+            "/api/v0/chat_session/delete",
+            json={"chat_session_id": session_id},
+            timeout=timeout,
+        )
+        if response.status_code >= 400:
+            return False
+        data = response.json()
+        if not isinstance(data, dict) or data.get("code") not in (0, "0", None):
+            return False
+        inner = data.get("data")
+        if isinstance(inner, dict) and inner.get("biz_code") not in (0, "0", None):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def delete_owned_chat(session_id):
+    """Delete one RaynETS-made chat. Never deletes any other chat."""
+    if not owned_chat(session_id):
+        return False
+    try:
+        client = _delete_client()
+    except Exception:
+        client = None
+    deleted = delete_chat_session(client, session_id)
+    if deleted:
+        forget_owned_chat(session_id)
+    return deleted
+
+
 class StatusMiddleware:
     """Serve GET /raynets/status for the RaynETS Settings page."""
 
@@ -285,6 +425,144 @@ class StatusMiddleware:
                 await send({"type": "http.response.body", "body": body})
                 return
         await self.app(scope, receive, send)
+
+
+class RaynETSMiddleware:
+    """Delete DeepSeek chats that RaynETS requests created.
+
+    POST /raynets/chat/delete deletes one recorded chat when RaynETS is done
+    with it. Requests to /v1/chat/completions with X-RaynETS-Chat: temporary
+    are deleted after the answer; X-RaynETS-Chat: keep chats stay open until
+    RaynETS deletes them, or until the answer does not return their chat id.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        method = scope.get("method", "")
+        if method == "POST" and path == "/raynets/chat/delete":
+            await self.handle_delete(receive, send)
+            return
+        mode = ""
+        if method == "POST" and path == "/v1/chat/completions":
+            for name, value in scope.get("headers") or []:
+                if name.lower() == b"x-raynets-chat":
+                    try:
+                        mode = value.decode("latin-1").strip().lower()
+                    except Exception:
+                        mode = ""
+                    break
+        if mode not in ("keep", "temporary"):
+            await self.app(scope, receive, send)
+            return
+
+        token = uuid.uuid4().hex
+        context_token = _raynets_request_id.set(token)
+        response = {"status": 0, "body": bytearray(), "truncated": False}
+
+        async def send_wrapper(message):
+            kind = message.get("type")
+            if kind == "http.response.start":
+                response["status"] = int(message.get("status") or 0)
+            elif kind == "http.response.body":
+                chunk = message.get("body") or b""
+                if chunk and not response["truncated"]:
+                    if len(response["body"]) + len(chunk) <= 244 * 1024:
+                        response["body"].extend(chunk)
+                    else:
+                        response["truncated"] = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            _raynets_request_id.reset(context_token)
+            with _raynets_created_lock:
+                created = _raynets_created.pop(token, [])
+            if created:
+                to_delete = self.sessions_to_delete(mode, response, created)
+                if to_delete:
+                    await self.delete_sessions(to_delete)
+
+    def sessions_to_delete(self, mode, response, created):
+        if mode == "temporary":
+            return list(created)
+        if response["status"] != 200:
+            return list(created)
+        if response["truncated"]:
+            return []
+        text = bytes(response["body"]).decode("utf-8", "replace")
+        try:
+            payload = json.loads(text)
+        except Exception:
+            if '"conversation_id"' in text:
+                return [sid for sid in created if sid not in text]
+            return list(created)
+        conversation_id = ""
+        if isinstance(payload, dict) and isinstance(payload.get("conversation_id"), str):
+            conversation_id = payload["conversation_id"]
+        if not conversation_id:
+            return list(created)
+        session_id = session_id_from_conversation(conversation_id)
+        return [sid for sid in created if sid != session_id]
+
+    async def delete_sessions(self, session_ids):
+        try:
+            from starlette.concurrency import run_in_threadpool
+        except Exception:
+            run_in_threadpool = None
+        for session_id in session_ids:
+            try:
+                if run_in_threadpool is not None:
+                    await run_in_threadpool(delete_owned_chat, session_id)
+                else:
+                    threading.Thread(
+                        target=delete_owned_chat, args=(session_id,), daemon=True
+                    ).start()
+            except Exception:
+                pass
+
+    async def handle_delete(self, receive, send):
+        body = bytearray()
+        try:
+            while True:
+                message = await receive()
+                if message.get("type") != "http.request":
+                    break
+                body.extend(message.get("body") or b"")
+                if not message.get("more_body") or len(body) > 65536:
+                    break
+            payload = json.loads(bytes(body).decode("utf-8", "replace") or "{}")
+        except Exception:
+            payload = {}
+        conversation_id = (
+            payload.get("conversation_id") if isinstance(payload, dict) else ""
+        )
+        session_id = session_id_from_conversation(conversation_id)
+        deleted = False
+        if owned_chat(session_id):
+            try:
+                from starlette.concurrency import run_in_threadpool
+                deleted = bool(await run_in_threadpool(delete_owned_chat, session_id))
+            except Exception:
+                deleted = False
+        response_body = json.dumps({"deleted": bool(deleted)}).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"cache-control", b"no-store"),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": response_body})
 
 
 def port_in_use(host: str, port: int) -> bool:
@@ -453,7 +731,11 @@ def install_deepseek_fixes(ds_client, ds_auth):
     The upstream parser ignored those frames, so the helper returned an empty
     answer and hid the real reason. The current stream also switches text
     fragments without an "o" field and sends bare {"v": "..."} text deltas.
+    Chats created by marked RaynETS requests are recorded, so only those chats
+    are deleted later.
     """
+    global _ds_client_module
+    _ds_client_module = ds_client
     cls = getattr(ds_client, "DeepSeekClient", None)
     if cls is None or getattr(cls, "_raynets_stream_fixed", False):
         return
@@ -463,6 +745,8 @@ def install_deepseek_fixes(ds_client, ds_auth):
     def error_text(message):
         text = " ".join(str(message or "").split())[:300] or "DeepSeek stopped the reply"
         lower = text.lower()
+        if STALE_CHAT_RE.search(lower):
+            return f"DeepSeek rejected the old chat: {text}"
         for word in (
             "suspend",
             "muted",
@@ -504,11 +788,13 @@ def install_deepseek_fixes(ds_client, ds_auth):
             biz_msg = str(inner.get("biz_msg") or "")
             biz_code = inner.get("biz_code")
             try:
-                muted = int(biz_code) == 5
+                biz_number = int(biz_code) if biz_code not in (None, "") else 0
             except (TypeError, ValueError):
-                muted = False
-            if muted or "mute" in biz_msg.lower():
+                biz_number = -1
+            if biz_number == 5 or "mute" in biz_msg.lower():
                 return error_text(biz_msg or "user is muted")
+            if biz_number not in (0,) or biz_msg:
+                return error_text(biz_msg or f"business error {biz_code}")
         toast = data.get("toast")
         if isinstance(toast, dict) and str(toast.get("type", "")).lower() == "error":
             return error_text(toast.get("content") or toast.get("msg"))
@@ -702,7 +988,21 @@ def install_deepseek_fixes(ds_client, ds_auth):
             pass
         return headers
 
+    original_create_chat_session = cls.create_chat_session
+
+    def create_chat_session(self):
+        session_id = original_create_chat_session(self)
+        global _helper_client
+        _helper_client = self
+        token = _raynets_request_id.get()
+        if token:
+            with _raynets_created_lock:
+                _raynets_created.setdefault(token, []).append(session_id)
+            remember_owned_chat(session_id)
+        return session_id
+
     cls._base_headers = base_headers
+    cls.create_chat_session = create_chat_session
     ds_client._parse_sse = parse_sse_checked
     cls._raynets_stream_fixed = True
 
@@ -940,7 +1240,7 @@ def main() -> int:
         refresh_saved_session()
 
     wrapped = CORSMiddleware(
-        StatusMiddleware(app),
+        RaynETSMiddleware(StatusMiddleware(app)),
         allow_origins=ALLOWED_ORIGINS,
         allow_origin_regex=ALLOWED_ORIGIN_RE,
         allow_methods=["GET", "POST", "OPTIONS"],

@@ -34,6 +34,7 @@ import {
   testOpenAI,
   type OpenAICompatId,
 } from "./openai-compat";
+import { beginDeepSeekChapter, type DeepSeekChatHandle } from "./deepseek-chat";
 import { isDeepSeekWaitAbort } from "./deepseek-gate";
 import { recordEngineSpeed } from "./speed";
 import { buildDeepSeekReviewPrompt, buildReviewPrompts, parseNumberedResponse } from "./prompt";
@@ -48,6 +49,8 @@ export interface RawRequest {
   maxOutputTokens?: number;
   /** Cancels a DeepSeek request that is still waiting for its turn. */
   signal?: AbortSignal;
+  /** DeepSeek chat to reuse for this request; omit for a one-off chat. */
+  deepseekChat?: DeepSeekChatHandle;
   /** Wait for a closed DeepSeek helper instead of failing at once. */
   waitForHelper?: boolean;
 }
@@ -59,6 +62,8 @@ export interface TranslateRequest {
   quality: Quality;
   contextHint?: string;
   glossary?: GlossaryEntry[];
+  /** DeepSeek chat to reuse for this request; omit for a one-off chat. */
+  deepseekChat?: DeepSeekChatHandle;
   /** Cancels a DeepSeek request that is still waiting for its turn. */
   signal?: AbortSignal;
 }
@@ -208,6 +213,9 @@ interface TranslateChapterArgs {
   checkPause?: () => Promise<void>;
   glossary?: GlossaryEntry[];
   skipCache?: boolean;
+  /** Book and chapter ids let DeepSeek reuse one chat for 10 chapters. */
+  bookId?: string;
+  chapterId?: string;
 }
 
 interface TranslateChapterRunResult {
@@ -351,6 +359,10 @@ export class TranslationManager {
     }
 
     const chunks = buildChunks(args.paragraphs, CHUNK_CHARS);
+    const deepseekChat =
+      this.providerId === "deepseek" && args.bookId && args.chapterId
+        ? await beginDeepSeekChapter(args.bookId, args.chapterId)
+        : undefined;
     let doneCount = 0;
     let failed = false;
     let lastError: string | undefined;
@@ -375,6 +387,7 @@ export class TranslationManager {
         args.contextHint,
         args.glossary,
         args.skipCache,
+        deepseekChat,
       );
       for (let k = 0; k < chunk.paragraphs.length; k++) {
         rows[chunk.startIdx + k] = chunkResult.rows[k] ?? "";
@@ -398,7 +411,7 @@ export class TranslationManager {
     // make sense. A failed review never fails the chapter; the translated row
     // stays as it was.
     if (!failed && !this.stopRequested) {
-      const review = await this.reviewRows(rows, args);
+      const review = await this.reviewRows(rows, args, deepseekChat);
       if (review.stopped || this.stopRequested) return stoppedResult();
     }
 
@@ -418,6 +431,7 @@ export class TranslationManager {
   private async reviewRows(
     rows: string[],
     args: TranslateChapterArgs,
+    deepseekChat?: DeepSeekChatHandle,
   ): Promise<{ stopped: boolean }> {
     const cfg = this.cfg();
     if (!cfg || !this.client.hasKey(cfg)) return { stopped: false };
@@ -480,7 +494,7 @@ export class TranslationManager {
         this.providerId === "deepseek"
           ? { system: "", user: buildDeepSeekReviewPrompt(reviewInput) }
           : buildReviewPrompts(reviewInput);
-      const reply = await this.callReview(cfg, system, user);
+      const reply = await this.callReview(cfg, system, user, deepseekChat);
       if (this.stopRequested) return { stopped: true };
       if (reply.stop) break;
       if (reply.text) {
@@ -522,6 +536,7 @@ export class TranslationManager {
     cfg: ProviderConfig,
     system: string,
     user: string,
+    deepseekChat?: DeepSeekChatHandle,
   ): Promise<{ text: string | null; stop: boolean }> {
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       if (this.stopRequested) return { text: null, stop: true };
@@ -536,6 +551,7 @@ export class TranslationManager {
           temperature: 0.2,
           maxOutputTokens: 8192,
           signal: this.waitAbort.signal,
+          deepseekChat,
           waitForHelper: true,
         });
         const trimmed = text.trim();
@@ -583,6 +599,7 @@ export class TranslationManager {
     contextHint?: string,
     glossary?: GlossaryEntry[],
     skipCache?: boolean,
+    deepseekChat?: DeepSeekChatHandle,
   ): Promise<{
     rows: string[];
     provider: ProviderId | null;
@@ -666,6 +683,7 @@ export class TranslationManager {
           quality: this.opts.quality,
           contextHint,
           glossary,
+          deepseekChat,
           signal: this.waitAbort.signal,
         });
 
@@ -735,9 +753,21 @@ export class TranslationManager {
         if (bad.length > 0) {
           // Try the rejected paragraphs one at a time so one hard line does not
           // spoil the whole chapter.
-          const singleResults = await Promise.all(
-            bad.map((k) => this.retrySingle(paragraphs[missing[k]], contextHint, glossary)),
-          );
+          const singleResults: Array<string | null> = [];
+          if (this.providerId === "deepseek") {
+            // Reuse one chat in order so each retry follows the previous reply.
+            for (const k of bad) {
+              singleResults.push(
+                await this.retrySingle(paragraphs[missing[k]], contextHint, glossary, deepseekChat),
+              );
+            }
+          } else {
+            singleResults.push(
+              ...(await Promise.all(
+                bad.map((k) => this.retrySingle(paragraphs[missing[k]], contextHint, glossary)),
+              )),
+            );
+          }
           if (this.stopRequested) {
             return { rows, provider: null, failed: true, stopped: true, error: "Stopped." };
           }
@@ -868,12 +898,14 @@ export class TranslationManager {
         contextHint,
         glossary,
         skipCache,
+        deepseekChat,
       );
       const right = await this.translateParagraphs(
         paragraphs.slice(mid),
         contextHint,
         glossary,
         skipCache,
+        deepseekChat,
       );
       const combined = [...left.rows, ...right.rows];
       const anyFailed = left.failed || right.failed;
@@ -892,6 +924,7 @@ export class TranslationManager {
     text: string,
     contextHint?: string,
     glossary?: GlossaryEntry[],
+    deepseekChat?: DeepSeekChatHandle,
   ): Promise<string | null> {
     for (;;) {
       if (this.stopRequested) return null;
@@ -909,6 +942,7 @@ export class TranslationManager {
           quality: this.opts.quality,
           contextHint: contextHint ? `${contextHint} Translate this single paragraph carefully.` : undefined,
           glossary,
+          deepseekChat,
           signal: this.waitAbort.signal,
         });
         const translated = res.paragraphs[0]?.trim() ?? "";
